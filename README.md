@@ -35,10 +35,11 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
   (cylinders, cones, spheroids, paraboloids, hyperboloids), with bounding-sphere groups.
 - **Materials**: diffuse, glass/water, and metal from perfect mirror to glossy (GGX).
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
-- **Live preview window** (Windows): watch the image converge, orbit the camera, adjust exposure.
+- **Live preview window** (Windows, and Linux with X11): watch the image converge, orbit the
+  camera, adjust exposure.
 - **Two GPU backends**: CUDA for NVIDIA GPUs, and OpenCL for GPUs of any vendor.
-- **No dependencies** beyond the CUDA toolkit or OpenCL. The PNG writer and preview window are
-  built in.
+- **No dependencies** beyond the CUDA toolkit or OpenCL, and Xlib for the window on Linux. The
+  PNG writer and preview window are built in.
 
 ## Requirements
 
@@ -51,12 +52,14 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
     ICD loader to build, and the GPU's OpenCL driver to run. On Ubuntu that is
     `opencl-headers` and `ocl-icd-opencl-dev`, plus `intel-opencl-icd` for Intel GPUs. On
     Windows the CUDA toolkit includes the headers and loader, so a CUDA build has both backends.
+- For the preview window on Linux, the X11 headers: `libx11-dev` on Ubuntu. Without them the
+  program renders straight to a PNG.
 
 The CUDA backend was tested on Windows 11 with an RTX 5090, CUDA 13.5 and Visual Studio 2026
 (MSVC 19.52). It also builds on Linux with CUDA 13.5 and GCC 15, but has not been run there.
 The OpenCL backend was tested on Ubuntu 26.04 with GCC 15 and Intel's compute
-runtime 26.05, on an Intel Arc A550M and an Intel Iris Xe. On Linux the preview window is
-compiled out and the program renders straight to a PNG.
+runtime 26.05, on an Intel Arc A550M and an Intel Iris Xe. The Linux preview window was tested
+on the same machine's GNOME desktop, which runs X11 programs through XWayland.
 
 ## Build
 
@@ -71,14 +74,15 @@ cmake --build build
 On Linux, for example Ubuntu with an Intel GPU:
 
 ```bash
-sudo apt install cmake g++ opencl-headers ocl-icd-opencl-dev intel-opencl-icd
+sudo apt install cmake g++ opencl-headers ocl-icd-opencl-dev intel-opencl-icd libx11-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
 The build includes each backend whose toolkit it finds, and the configure step prints which.
 To require a backend or leave it out, pass `-DRAYCORE_CUDA=ON` or `OFF`, and likewise
-`-DRAYCORE_OPENCL`.
+`-DRAYCORE_OPENCL`. On Linux it also prints `RayCore preview window: X11`, or `none` if it
+found no X11 headers.
 
 The CUDA backend targets the GPU in your machine (`CMAKE_CUDA_ARCHITECTURES=native`). To build
 for other GPUs, list their architectures, e.g. `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. The
@@ -97,7 +101,8 @@ build\raycore.exe --list-devices                        # the GPUs the renderer 
 build\raycore.exe --backend opencl --device 1           # OpenCL, on the second device listed
 ```
 
-On Linux the program is `build/raycore`, with the same options.
+On Linux the program is `build/raycore`, with the same options. Where it cannot open a window,
+such as over SSH without X forwarding, it says why and renders to the PNG.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -111,7 +116,7 @@ On Linux the program is `build/raycore`, with the same options.
 | `--seed N` | random seed | 1 |
 | `--out FILE` | output PNG | `<scene>.png` |
 | `--save-every N` | also save every N passes | off |
-| `--no-window` | no preview window | window on (Windows) |
+| `--no-window` | no preview window | window on |
 | `--backend NAME` | `cuda` or `opencl` | CUDA if there is a CUDA GPU, else OpenCL |
 | `--device N` | OpenCL device, numbered as `--list-devices` shows them | the fastest GPU |
 | `--list-devices` | list the GPUs the renderer can use, then exit | - |
@@ -139,7 +144,8 @@ The preview window adds 2 to 4%. Slower GPUs scale accordingly. To see the GPU's
 
 With OpenCL on an Intel Arc A550M laptop GPU, a pass takes about 10.8 ms for the Cornell box,
 10.6 ms for the table and 18.5 ms for the bulb, so the default 2000 passes take 21 to 37
-seconds. The integrated Iris Xe takes about 32 ms per pass for the Cornell box.
+seconds. The integrated Iris Xe takes about 32 ms per pass for the Cornell box. With the preview
+window open, the Arc's passes take less than 1% longer.
 
 ## How it works
 
@@ -247,7 +253,8 @@ same seed. Their renders match the CUDA renders in `renders/` to within the rend
 | `src/scene.h`, `src/scenes.cpp` | Scene description, building helpers, the built-in scenes |
 | `src/vecmath.h` | Vector math, sampling, RNG, colour matching functions (host + device) |
 | `src/main.cpp` | Command line, render loop, orbit camera |
-| `src/preview.cpp` / `preview.h` | Win32 live preview window |
+| `src/preview.cpp` / `preview.h` | Live preview window: the interface and the Win32 version |
+| `src/preview_x11.cpp` | The X11 version of the preview window, for Linux |
 | `src/image_io.cpp` / `image_io.h` | Dependency-free PNG writer |
 
 ## Making your own scene

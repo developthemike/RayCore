@@ -86,9 +86,22 @@ if(HAVE_OPENCL)
   target_link_libraries(raycore PRIVATE OpenCL::OpenCL)
 endif()
 
+# Preview window: Win32 on Windows (preview.cpp), Xlib elsewhere when X11 is found (Ubuntu:
+# libx11-dev). Without either the program renders to a file only.
+set(PREVIEW_WINDOW none)
 if(WIN32)
   target_link_libraries(raycore PRIVATE user32 gdi32)
+  set(PREVIEW_WINDOW Win32)
+else()
+  find_package(X11)
+  if(X11_FOUND)
+    target_sources(raycore PRIVATE src/preview_x11.cpp)
+    target_compile_definitions(raycore PRIVATE RAYCORE_HAVE_X11=1)
+    target_link_libraries(raycore PRIVATE X11::X11)
+    set(PREVIEW_WINDOW X11)
+  endif()
 endif()
+message(STATUS "RayCore preview window: ${PREVIEW_WINDOW}")
 
 if(MSVC)
   # CUB/CCCL (CUDA 13+) requires MSVC's standard-conforming preprocessor.
