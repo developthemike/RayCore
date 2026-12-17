@@ -26,6 +26,7 @@ struct PreviewWindow::Impl {
         if (frame.empty()) return;
         RECT rc;
         GetClientRect(hwnd, &rc);
+        const int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = frameW;
@@ -33,10 +34,15 @@ struct PreviewWindow::Impl {
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, nullptr);
-        StretchDIBits(dc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, 0, 0, frameW, frameH,
-                      frame.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        if (cw == frameW && ch == frameH) {  // the renderer scaled it already: plain copy
+            SetDIBitsToDevice(dc, 0, 0, frameW, frameH, 0, 0, 0, frameH, frame.data(), &bmi,
+                              DIB_RGB_COLORS);
+            return;
+        }
+        // Only while the window is being resized, until a frame of the new size arrives.
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, 0, 0, cw, ch, 0, 0, frameW, frameH, frame.data(), &bmi, DIB_RGB_COLORS,
+                      SRCCOPY);
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -59,6 +65,9 @@ struct PreviewWindow::Impl {
                 return 0;
             case WM_ERASEBKGND:
                 return 1;  // the image covers the whole client area
+            case WM_SIZE:
+                self->input.resized = true;
+                return 0;
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 HDC dc = BeginPaint(hwnd, &ps);
@@ -164,6 +173,15 @@ void PreviewWindow::wait(int timeoutMs) {
     pump();
 }
 
+void PreviewWindow::clientSize(int& width, int& height) const {
+    width = height = 0;
+    if (!isOpen()) return;
+    RECT rc;
+    GetClientRect(m_->hwnd, &rc);
+    width = rc.right - rc.left;
+    height = rc.bottom - rc.top;
+}
+
 void PreviewWindow::present(const uint8_t* bgra, int width, int height) {
     if (!isOpen()) return;
     m_->frame.assign(bgra, bgra + (size_t)width * height * 4);
@@ -193,6 +211,7 @@ bool PreviewWindow::create(int, int, const char*) { return false; }
 bool PreviewWindow::isOpen() const { return false; }
 void PreviewWindow::pump() {}
 void PreviewWindow::wait(int) {}
+void PreviewWindow::clientSize(int& width, int& height) const { width = height = 0; }
 void PreviewWindow::present(const uint8_t*, int, int) {}
 void PreviewWindow::setTitle(const char*) {}
 PreviewWindow::Input PreviewWindow::takeInput() { return Input{}; }

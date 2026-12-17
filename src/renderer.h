@@ -35,9 +35,12 @@ public:
 
     void setCamera(const CameraDesc& camera);  // restarts accumulation
     void reset();
+    // Queues one pass on the GPU and returns without waiting for it, unless several passes are
+    // already queued (then it waits for the oldest to finish).
     void renderPass();
+    void synchronize();  // waits until every queued pass has finished
 
-    int passes() const;
+    int passes() const;  // passes queued since the last reset
     double photonsTraced() const;
     int width() const;
     int height() const;
@@ -46,6 +49,14 @@ public:
     void readImage(std::vector<uint8_t>& pixels, float exposure, bool bgra = false);
     // Linear radiance, 3 floats per pixel.
     void readRadiance(std::vector<float>& rgb);
+
+    // Window preview, without stalling the GPU: requestPreview queues the image, tone mapped and
+    // scaled to w x h, behind the passes queued so far (ignored while one is pending);
+    // finishedPreview returns its BGRA pixels once they have arrived, else nullptr. The pixels
+    // stay valid until the next requestPreview.
+    void requestPreview(int w, int h, float exposure);
+    bool previewPending() const;
+    const uint8_t* finishedPreview(int& w, int& h);
 
 private:
     struct Impl;

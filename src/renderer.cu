@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -44,21 +45,38 @@ struct Constants {
     vec3 spectralNorm;         // makes the wavelength->RGB weights average to 1 per channel
     uint32_t seed;
     unsigned long long alpha[6];  // Kronecker sequence generators
+    int sceneWords;            // size of the scene tables in 16-byte words
+    int matOffset, mediaOffset, lightOffset;  // byte offsets of the tables (primitives at 0)
 };
 
-__constant__ Primitive c_prims[kMaxPrims];
-__constant__ Material c_mats[kMaxMaterials];
-__constant__ Medium c_media[kMaxMedia];
-__constant__ Light c_lights[kMaxLights];
 __constant__ Constants c_k;
 
-// One (grid cell, visible point) pair of the photon lookup hash grid.
-struct __align__(16) GridEntry {
-    float x, y, z, r2;       // visible point position and squared gather radius
-    unsigned long long key;  // packed cell coordinates (to reject hash collisions)
-    int vp;                  // pixel index
-    int pad;
-};
+// The scene tables (primitives, materials, media, lights) live in global memory, and every
+// block that traces rays copies them into shared memory first (loadScene). While testing
+// intersections all threads of a warp read the same primitive, and after a hit each reads its
+// own primitive, material and media: shared memory serves both patterns at full speed, while
+// constant memory serialises the second (one address at a time).
+extern __shared__ float4 s_scene[];
+
+__device__ __forceinline__ const Primitive& primAt(int i) {
+    return reinterpret_cast<const Primitive*>(s_scene)[i];
+}
+__device__ __forceinline__ const Material& matAt(int i) {
+    return reinterpret_cast<const Material*>(reinterpret_cast<const char*>(s_scene) + c_k.matOffset)[i];
+}
+__device__ __forceinline__ const Medium& mediumAt(int i) {
+    return reinterpret_cast<const Medium*>(reinterpret_cast<const char*>(s_scene) + c_k.mediaOffset)[i];
+}
+__device__ __forceinline__ const Light& lightAt(int i) {
+    return reinterpret_cast<const Light*>(reinterpret_cast<const char*>(s_scene) + c_k.lightOffset)[i];
+}
+
+// Called by every thread of the block before it touches the scene.
+__device__ __forceinline__ void loadScene(const float4* scene) {
+    const int tid = threadIdx.x + blockDim.x * threadIdx.y;
+    for (int i = tid; i < c_k.sceneWords; i += blockDim.x * blockDim.y) s_scene[i] = scene[i];
+    __syncthreads();
+}
 
 struct Buffers {
     float4* ld;           // sum over passes of directly computed radiance (rgb)
@@ -70,8 +88,14 @@ struct Buffers {
     float4* phi;          // photon flux gathered this pass (rgb) and photon count M (w)
     int* bucketCount;     // hash grid: entries per bucket (hashSize + 1 ints)
     int* bucketStart;     // hash grid: exclusive prefix sum of bucketCount
-    GridEntry* entries;   // hash grid entries, grouped by bucket
-    float* maxRadius;     // largest gather radius (grid cell size)
+    // Hash grid entries, grouped by bucket (at most 8 per pixel). An entry is one (cell, visible
+    // point) pair: the point's position and squared radius, and its pixel index times 8 plus the
+    // cell's place in the point's 2x2x2 block of cells.
+    float4* entryPos;
+    int* entryVp;
+    float* maxRadius;     // largest gather radius (half the grid cell size)
+    int* photonNext;      // next photon to trace in this pass
+    const float4* scene;  // scene tables, copied to shared memory by loadScene
     unsigned int hashMask;
 };
 
@@ -193,12 +217,12 @@ __device__ __forceinline__ vec3 surfaceNormal(const Primitive& P, vec3 hp) {
 // The scene is a few dozen analytic surfaces, so a flat loop is enough. A bounding sphere
 // (PRIM_BOUND) lets a warp skip the group of primitives behind it when no ray of the warp comes
 // near it. Skipping only when the whole warp agrees keeps every thread on the same primitive,
-// so the constant-memory reads stay broadcasts.
+// so the shared-memory reads stay broadcasts.
 __device__ __forceinline__ bool traceClosest(vec3 o, vec3 d, float& tHit, int& prim) {
     float tBest = kInf;
     int best = -1;
     for (int i = 0; i < c_k.numPrims; ++i) {
-        const Primitive& P = c_prims[i];
+        const Primitive& P = primAt(i);
         if (P.type == PRIM_BOUND) {
             const bool miss = !hitBound(P, o, d, tBest);
             if (__all_sync(__activemask(), miss)) i += P.skip;
@@ -214,7 +238,7 @@ __device__ __forceinline__ bool traceClosest(vec3 o, vec3 d, float& tHit, int& p
 
 __device__ __forceinline__ bool occluded(vec3 o, vec3 d, float tMax) {
     for (int i = 0; i < c_k.numPrims; ++i) {
-        const Primitive& P = c_prims[i];
+        const Primitive& P = primAt(i);
         if (P.type == PRIM_BOUND) {
             const bool miss = !hitBound(P, o, d, tMax);
             if (__all_sync(__activemask(), miss)) i += P.skip;
@@ -240,7 +264,7 @@ __device__ __forceinline__ vec3 albedoAt(const Material& M, vec3 p) {
 // Beer-Lambert absorption along a segment that ended on this surface, travelling through the
 // medium on the side it arrived from.
 __device__ __forceinline__ void absorb(const Material& M, bool front, float t, vec3& beta) {
-    const vec3 s = c_media[front ? M.mediumFront : M.mediumBack].sigmaA;
+    const vec3 s = mediumAt(front ? M.mediumFront : M.mediumBack).sigmaA;
     if (s.x > 0.0f || s.y > 0.0f || s.z > 0.0f) beta *= expNeg(s * t);
 }
 
@@ -259,8 +283,8 @@ template <bool kRadiance>
 __device__ __forceinline__ void scatterDielectric(const Material& M, bool front, vec3 p, vec3 nf,
                                                   vec3& o, vec3& d, vec3& beta, float& lambda,
                                                   Rng& rng) {
-    const Medium& mi = c_media[front ? M.mediumFront : M.mediumBack];
-    const Medium& mt = c_media[front ? M.mediumBack : M.mediumFront];
+    const Medium& mi = mediumAt(front ? M.mediumFront : M.mediumBack);
+    const Medium& mt = mediumAt(front ? M.mediumBack : M.mediumFront);
     if (lambda == 0.0f && (mi.cauchyB > 0.0f || mt.cauchyB > 0.0f)) {
         // First dispersive interface: commit the path to one wavelength. The RGB weight has an
         // expected value of (1,1,1), so white light stays white on average while the refraction
@@ -347,7 +371,7 @@ __device__ __forceinline__ float spotFalloff(float cosTheta, float cosMax, float
 
 __device__ __forceinline__ int selectLight(float u) {
     int i = 0;
-    while (i < c_k.numLights - 1 && u >= c_lights[i].cdf) ++i;
+    while (i < c_k.numLights - 1 && u >= lightAt(i).cdf) ++i;
     return i;
 }
 
@@ -388,9 +412,9 @@ __device__ __forceinline__ bool shadowed(vec3 p, vec3 nf, vec3 lp, vec3 ln) {
 // Next-event estimation: one shadow ray to a point on a light. Light that reaches p only
 // through glass is blocked here; it arrives via photons instead (that is the caustic).
 __device__ vec3 directLight(vec3 p, vec3 nf, float uSel, float u1, float u2) {
-    const Light& L = c_lights[selectLight(uSel)];
+    const Light& L = lightAt(selectLight(uSel));
     vec3 lp, ln;
-    sampleLightSurface(c_prims[L.prim], u1, u2, lp, ln);
+    sampleLightSurface(primAt(L.prim), u1, u2, lp, ln);
     vec3 wi = lp - p;
     const float dist2 = dot(wi, wi);
     if (dist2 < 1e-10f) return vec3(0.0f);
@@ -408,7 +432,7 @@ __device__ vec3 directLight(vec3 p, vec3 nf, float uSel, float u1, float u2) {
 // distance 'dist' under cosine 'cosL' (for multiple importance sampling).
 __device__ __forceinline__ float lightPdf(int prim, float dist, float cosL) {
     for (int i = 0; i < c_k.numLights; ++i)
-        if (c_lights[i].prim == prim) return c_lights[i].pmf * dist * dist / (c_lights[i].area * cosL);
+        if (lightAt(i).prim == prim) return lightAt(i).pmf * dist * dist / (lightAt(i).area * cosL);
     return 0.0f;
 }
 
@@ -416,9 +440,9 @@ __device__ __forceinline__ float lightPdf(int prim, float dist, float cosL) {
 // heuristic. Without it small bright lights would show up in glossy reflections only when a
 // randomly reflected ray happens to hit them, i.e. as fireflies.
 __device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 wo, Rng& rng) {
-    const Light& L = c_lights[selectLight(rng.next())];
+    const Light& L = lightAt(selectLight(rng.next()));
     vec3 lp, ln;
-    sampleLightSurface(c_prims[L.prim], rng.next(), rng.next(), lp, ln);
+    sampleLightSurface(primAt(L.prim), rng.next(), rng.next(), lp, ln);
     vec3 wi = lp - p;
     const float dist2 = dot(wi, wi);
     if (dist2 < 1e-10f) return vec3(0.0f);
@@ -460,6 +484,35 @@ __device__ __forceinline__ uint32_t cellHash(unsigned long long k) {
     return (uint32_t)k;
 }
 
+// Hash bucket of a grid cell. Only the 4x4x4 block of cells around it is hashed; the 64 cells of
+// a block get 64 consecutive buckets. Neighbouring pixels see neighbouring cells, so the entries
+// one warp writes while building the grid land close together in memory instead of all over it.
+__device__ __forceinline__ uint32_t cellBucket(const Buffers& B, int x, int y, int z) {
+    const uint32_t local = (uint32_t)((x & 3) | ((y & 3) << 2) | ((z & 3) << 4));
+    return ((cellHash(cellKey(x >> 2, y >> 2, z >> 2)) << 6) | local) & B.hashMask;
+}
+
+// The grid's cells are as wide as the largest gather sphere, so a visible point overlaps at most
+// 2 cells along each axis: at most 8 entries per point, and the entry buffers can be sized once.
+__device__ __forceinline__ float gridInvCell(const Buffers& B) { return 0.5f / *B.maxRadius; }
+
+// First cell overlapped by the visible point's gather sphere, and whether it reaches into the
+// next cell along each axis (bit 0: x, 1: y, 2: z).
+__device__ __forceinline__ int cellSpan(float4 vp, float inv, int lo[3]) {
+    const float r = sqrtf(vp.w);
+    const float c[3] = {vp.x, vp.y, vp.z};
+    int span = 0;
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+        lo[a] = (int)floorf((c[a] - r) * inv);
+        if ((int)floorf((c[a] + r) * inv) > lo[a]) span |= 1 << a;
+    }
+    return span;
+}
+
+// Cell k (0..7) of the 2x2x2 block starting at lo, if the gather sphere reaches it.
+__device__ __forceinline__ bool spanCell(int span, int k) { return (k & ~span) == 0; }
+
 __device__ __forceinline__ void atomicAddFloat4(float4* a, float4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     atomicAdd(a, v);  // native 128-bit vector atomic on Hopper / Blackwell
@@ -471,22 +524,28 @@ __device__ __forceinline__ void atomicAddFloat4(float4* a, float4 v) {
 #endif
 }
 
-// Add a photon's flux to every visible point whose gather sphere contains it.
+// Add a photon's flux to every visible point whose gather sphere contains it. The bucket also
+// holds points of other cells that hash to it; the distance test rejects nearly all of them, and
+// the cell tag makes sure a point that has two of its cells in this bucket counts only once.
 __device__ void depositPhoton(const Buffers& B, vec3 p, vec3 wi, vec3 power, float invCell) {
     const int cx = (int)floorf(p.x * invCell);
     const int cy = (int)floorf(p.y * invCell);
     const int cz = (int)floorf(p.z * invCell);
-    const unsigned long long key = cellKey(cx, cy, cz);
-    const uint32_t h = cellHash(key) & B.hashMask;
+    const uint32_t h = cellBucket(B, cx, cy, cz);
     const int begin = B.bucketStart[h], end = B.bucketStart[h + 1];
     for (int j = begin; j < end; ++j) {
-        const GridEntry e = B.entries[j];
-        if (e.key != key) continue;
+        const float4 e = __ldg(&B.entryPos[j]);
         const float dx = e.x - p.x, dy = e.y - p.y, dz = e.z - p.z;
-        if (dx * dx + dy * dy + dz * dz > e.r2) continue;
-        const float4 n = B.vpNrm[e.vp];
+        if (dx * dx + dy * dy + dz * dz > e.w) continue;
+        const int tagged = __ldg(&B.entryVp[j]);
+        int lo[3];
+        cellSpan(e, invCell, lo);  // the point's first cell, computed exactly as kGridFill did
+        const int ox = cx - lo[0], oy = cy - lo[1], oz = cz - lo[2];
+        if ((unsigned)(ox | oy | oz) > 1u || (tagged & 7) != (ox | (oy << 1) | (oz << 2))) continue;
+        const int vp = tagged >> 3;
+        const float4 n = B.vpNrm[vp];
         if (n.x * wi.x + n.y * wi.y + n.z * wi.z <= 0.0f) continue;  // arrived from behind
-        atomicAddFloat4(&B.phi[e.vp], make_float4(power.x, power.y, power.z, 1.0f));
+        atomicAddFloat4(&B.phi[vp], make_float4(power.x, power.y, power.z, 1.0f));
     }
 }
 
@@ -511,6 +570,7 @@ __device__ __forceinline__ void cameraRay(float px, float py, float lu, float lv
 // 1) Camera pass: follow specular bounces to the first diffuse surface, add direct light there
 //    and store the visible point that photons will be gathered at.
 __global__ void kCamera(Buffers B, int pass) {
+    loadScene(B.scene);
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= c_k.width || y >= c_k.height) return;
@@ -538,8 +598,8 @@ __global__ void kCamera(Buffers B, int pass) {
         float t;
         int prim;
         if (!traceClosest(o, d, t, prim)) break;
-        const Primitive& P = c_prims[prim];
-        const Material& M = c_mats[P.material];
+        const Primitive& P = primAt(prim);
+        const Material& M = matAt(P.material);
         const vec3 p = o + d * t;
         const vec3 n = surfaceNormal(P, p);
         const bool front = dot(d, n) < 0.0f;
@@ -587,112 +647,181 @@ __global__ void kCamera(Buffers B, int pass) {
     B.ld[pix] = make_float4(acc.x + L.x, acc.y + L.y, acc.z + L.z, 0.0f);
 }
 
-__device__ __forceinline__ void cellRange(float4 vp, float inv, int lo[3], int hi[3]) {
-    const float r = sqrtf(vp.w);
-    lo[0] = (int)floorf((vp.x - r) * inv); hi[0] = (int)floorf((vp.x + r) * inv);
-    lo[1] = (int)floorf((vp.y - r) * inv); hi[1] = (int)floorf((vp.y + r) * inv);
-    lo[2] = (int)floorf((vp.z - r) * inv); hi[2] = (int)floorf((vp.z + r) * inv);
+// The grid is built by a counting sort: count the entries of every bucket, prefix-sum the counts
+// into bucket ranges, then scatter the entries into their ranges. One warp handles 32 neighbouring
+// pixels, whose visible points mostly fall into the same few cells, so the lanes that share a
+// bucket are grouped: one atomic per group instead of one per entry, and the group's entries go
+// to adjacent slots.
+
+// Visible point of pixel i and the cells it overlaps (span = 0 and no cells for "none").
+__device__ __forceinline__ int gridSpan(const Buffers& B, int i, int numPixels, float4& vp, int lo[3]) {
+    lo[0] = lo[1] = lo[2] = 0;
+    vp = i < numPixels ? B.vpPos[i] : make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+    return vp.w < 0.0f ? -1 : cellSpan(vp, gridInvCell(B), lo);
 }
 
-// 2a) Count grid entries per hash bucket. Cell size = max radius, so each visible point
-//     overlaps at most 3x3x3 cells.
+__device__ __forceinline__ uint32_t spanBucket(const Buffers& B, const int lo[3], int k) {
+    return cellBucket(B, lo[0] + (k & 1), lo[1] + ((k >> 1) & 1), lo[2] + (k >> 2));
+}
+
+// 2a) Count grid entries per hash bucket.
 __global__ void kGridCount(Buffers B, int numPixels) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numPixels) return;
-    const float4 vp = B.vpPos[i];
-    if (vp.w < 0.0f) return;
-    int lo[3], hi[3];
-    cellRange(vp, 1.0f / *B.maxRadius, lo, hi);
-    for (int z = lo[2]; z <= hi[2]; ++z)
-        for (int y = lo[1]; y <= hi[1]; ++y)
-            for (int x = lo[0]; x <= hi[0]; ++x)
-                atomicAdd(&B.bucketCount[cellHash(cellKey(x, y, z)) & B.hashMask], 1);
+    float4 vp;
+    int lo[3];
+    const int span = gridSpan(B, blockIdx.x * blockDim.x + threadIdx.x, numPixels, vp, lo);
+    const unsigned lane = threadIdx.x & 31u;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const bool has = span >= 0 && spanCell(span, k);
+        const unsigned active = __ballot_sync(0xffffffffu, has);
+        if (has) {
+            const uint32_t h = spanBucket(B, lo, k);
+            const unsigned group = __match_any_sync(active, h);
+            if (lane == (unsigned)(__ffs(group) - 1)) atomicAdd(&B.bucketCount[h], __popc(group));
+        }
+    }
 }
 
-// 2b) Scatter entries into their bucket ranges (after an exclusive scan of the counts).
+// 2b) Scatter entries into their bucket ranges (after an exclusive scan of the counts). All slots
+//     are claimed before any is used, so the atomics are in flight together.
 __global__ void kGridFill(Buffers B, int numPixels) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numPixels) return;
-    const float4 vp = B.vpPos[i];
-    if (vp.w < 0.0f) return;
-    int lo[3], hi[3];
-    cellRange(vp, 1.0f / *B.maxRadius, lo, hi);
-    for (int z = lo[2]; z <= hi[2]; ++z)
-        for (int y = lo[1]; y <= hi[1]; ++y)
-            for (int x = lo[0]; x <= hi[0]; ++x) {
-                const unsigned long long key = cellKey(x, y, z);
-                const uint32_t h = cellHash(key) & B.hashMask;
-                const int slot = B.bucketStart[h] + atomicSub(&B.bucketCount[h], 1) - 1;
-                GridEntry e;
-                e.x = vp.x; e.y = vp.y; e.z = vp.z; e.r2 = vp.w;
-                e.key = key;
-                e.vp = i;
-                e.pad = 0;
-                B.entries[slot] = e;
-            }
+    float4 vp;
+    int lo[3];
+    const int span = gridSpan(B, i, numPixels, vp, lo);
+    const unsigned lane = threadIdx.x & 31u;
+    uint32_t h[8];
+    unsigned group[8];
+    int top[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const bool has = span >= 0 && spanCell(span, k);
+        const unsigned active = __ballot_sync(0xffffffffu, has);
+        group[k] = 0u;
+        top[k] = 0;
+        if (has) {
+            h[k] = spanBucket(B, lo, k);
+            group[k] = __match_any_sync(active, h[k]);
+            if (lane == (unsigned)(__ffs(group[k]) - 1)) top[k] = atomicSub(&B.bucketCount[h[k]], __popc(group[k]));
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (group[k]) {
+            // The group's slots are top-1, top-2, ... of its bucket range, one per lane in order.
+            const int t = __shfl_sync(group[k], top[k], __ffs(group[k]) - 1);
+            const int slot = B.bucketStart[h[k]] + t - 1 - __popc(group[k] & ((1u << lane) - 1u));
+            B.entryPos[slot] = vp;
+            B.entryVp[slot] = (i << 3) | k;
+        }
 }
 
 // 3) Photon pass: emit photons from the lights and splat them at every diffuse bounce after the
 //    first. Photons that went through glass before landing are what form the caustics.
-__global__ void kPhotons(Buffers B, int pass, int numPhotons) {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= numPhotons) return;
-    const float maxR = *B.maxRadius;
-    if (!(maxR > 0.0f)) return;
-    const float invCell = 1.0f / maxR;
 
-    Rng rng(pcgHash((uint32_t)tid * 0x9E3779B9u ^ pcgHash((uint32_t)pass + c_k.seed * 0x85EBCA6Bu)));
-
-    // Emission (light choice, position, direction) uses randomised quasi-Monte Carlo: this
-    // pass's photons form a Kronecker lattice with a fresh random shift every pass. That
-    // stratifies emission (smoother caustics than plain random numbers) without the striped
-    // aliasing one global sequence produces inside strongly magnifying caustics.
+// Start photon number 'index' of this pass: its random stream, and its origin, direction and
+// power on a light. Emission (light choice, position, direction) uses randomised quasi-Monte
+// Carlo: this pass's photons form a Kronecker lattice with a fresh random shift every pass. That
+// stratifies emission (smoother caustics than plain random numbers) without the striped aliasing
+// one global sequence produces inside strongly magnifying caustics.
+__device__ __forceinline__ void emitPhoton(int index, uint32_t passSeed, uint32_t passHash, vec3& o,
+                                           vec3& d, vec3& beta, Rng& rng) {
+    rng = Rng(pcgHash((uint32_t)index * 0x9E3779B9u ^ passSeed));
     float u[5];
-    const uint32_t passHash = pcgHash((uint32_t)pass * 0x9E3779B9u + c_k.seed);
+#pragma unroll
     for (int k = 0; k < 5; ++k) {
         const unsigned long long shift =
             (unsigned long long)pcgHash(passHash + 0x632BE5ABu * (uint32_t)(k + 1)) << 32;
-        u[k] = kronecker((unsigned long long)tid, c_k.alpha[k], shift);
+        u[k] = kronecker((unsigned long long)index, c_k.alpha[k], shift);
     }
-
-    const Light& L = c_lights[selectLight(u[4])];
+    const Light& L = lightAt(selectLight(u[4]));
     vec3 lp, ln;
-    sampleLightSurface(c_prims[L.prim], u[0], u[1], lp, ln);
-    vec3 o = lp + ln * kRayEps;
-    vec3 d = sampleCosine(ln, u[2], u[3], L.sin2Max);
-    vec3 beta = L.Le * (spotFalloff(dot(d, ln), L.cosMax, L.cosInner) * L.area * kPi * L.sin2Max / L.pmf);
+    sampleLightSurface(primAt(L.prim), u[0], u[1], lp, ln);
+    o = lp + ln * kRayEps;
+    d = sampleCosine(ln, u[2], u[3], L.sin2Max);
+    beta = L.Le * (spotFalloff(dot(d, ln), L.cosMax, L.cosInner) * L.area * kPi * L.sin2Max / L.pmf);
+}
+
+// One segment of a photon path: trace to the next surface, deposit there if it is diffuse and
+// not the first hit, and scatter. Returns false when the path ends.
+__device__ __forceinline__ bool photonBounce(const Buffers& B, int depth, float invCell, vec3& o,
+                                             vec3& d, vec3& beta, float& lambda, Rng& rng) {
+    float t;
+    int prim;
+    if (!traceClosest(o, d, t, prim)) return false;
+    const Primitive& P = primAt(prim);
+    const Material& M = matAt(P.material);
+    const vec3 p = o + d * t;
+    const vec3 n = surfaceNormal(P, p);
+    const bool front = dot(d, n) < 0.0f;
+    const vec3 nf = front ? n : -n;
+    absorb(M, front, t, beta);
+
+    if (M.type == MAT_EMISSIVE) return false;
+    if (M.type == MAT_DIFFUSE) {
+        // Direct light (depth 0) is already handled by next-event estimation.
+        if (depth > 0) depositPhoton(B, p, -d, beta, invCell);
+        // Russian roulette keeps photon power roughly constant.
+        const vec3 bNew = beta * albedoAt(M, p);
+        const float lOld = luminance(beta);
+        const float q = lOld > 0.0f ? fmaxf(0.0f, 1.0f - luminance(bNew) / lOld) : 1.0f;
+        if (rng.next() < q) return false;
+        beta = bNew * (1.0f / (1.0f - q));
+        d = sampleCosine(nf, rng.next(), rng.next(), 1.0f);
+        o = p + nf * kRayEps;
+        return true;
+    }
+    if (M.type == MAT_MIRROR) {
+        float pdf;
+        return reflectMetal(M, p, nf, o, d, beta, pdf, rng);
+    }
+    scatterDielectric<false>(M, front, p, nf, o, d, beta, lambda, rng);
+    return true;
+}
+
+// Persistent kernel: just enough threads to fill the GPU, each tracing photon after photon. Photon
+// paths vary a lot in length (most end after a few bounces, a few run to the depth limit), and a
+// warp that traced a fixed set of 32 photons would keep running until its longest path ended,
+// with most of its lanes idle. Here a lane whose photon has ended takes the next one right away.
+__global__ void __launch_bounds__(128) kPhotons(Buffers B, int pass, int numPhotons) {
+    const float maxR = *B.maxRadius;
+    if (!(maxR > 0.0f)) return;  // same for every thread
+    loadScene(B.scene);
+    const float invCell = gridInvCell(B);
+    const uint32_t passSeed = pcgHash((uint32_t)pass + c_k.seed * 0x85EBCA6Bu);
+    const uint32_t passHash = pcgHash((uint32_t)pass * 0x9E3779B9u + c_k.seed);
+    const unsigned lane = threadIdx.x & 31u;
+
+    int photon = -1;  // photon this lane is tracing; -1: needs a new one, -2: none left
+    int depth = 0;
+    vec3 o, d, beta;
     float lambda = 0.0f;
+    Rng rng(0u);
 
-    for (int depth = 0; depth < c_k.maxPhotonDepth; ++depth) {
-        float t;
-        int prim;
-        if (!traceClosest(o, d, t, prim)) break;
-        const Primitive& P = c_prims[prim];
-        const Material& M = c_mats[P.material];
-        const vec3 p = o + d * t;
-        const vec3 n = surfaceNormal(P, p);
-        const bool front = dot(d, n) < 0.0f;
-        const vec3 nf = front ? n : -n;
-        absorb(M, front, t, beta);
-
-        if (M.type == MAT_EMISSIVE) break;
-        if (M.type == MAT_DIFFUSE) {
-            // Direct light (depth 0) is already handled by next-event estimation.
-            if (depth > 0) depositPhoton(B, p, -d, beta, invCell);
-            // Russian roulette keeps photon power roughly constant.
-            const vec3 bNew = beta * albedoAt(M, p);
-            const float lOld = luminance(beta);
-            const float q = lOld > 0.0f ? fmaxf(0.0f, 1.0f - luminance(bNew) / lOld) : 1.0f;
-            if (rng.next() < q) break;
-            beta = bNew * (1.0f / (1.0f - q));
-            d = sampleCosine(nf, rng.next(), rng.next(), 1.0f);
-            o = p + nf * kRayEps;
-        } else if (M.type == MAT_MIRROR) {
-            float pdf;
-            if (!reflectMetal(M, p, nf, o, d, beta, pdf, rng)) break;
-        } else {
-            scatterDielectric<false>(M, front, p, nf, o, d, beta, lambda, rng);
+    for (;;) {
+        // Lanes without a photon take the next ones, with one atomic for the whole warp.
+        const unsigned need = __ballot_sync(0xffffffffu, photon == -1);
+        if (need) {
+            const int leader = __ffs(need) - 1;
+            int base = 0;
+            if ((int)lane == leader) base = atomicAdd(B.photonNext, __popc(need));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (photon == -1) {
+                const int index = base + __popc(need & ((1u << lane) - 1u));
+                if (index < numPhotons) {
+                    emitPhoton(index, passSeed, passHash, o, d, beta, rng);
+                    photon = index;
+                    depth = 0;
+                    lambda = 0.0f;
+                } else {
+                    photon = -2;
+                }
+            }
         }
+        if (!__any_sync(0xffffffffu, photon >= 0)) break;
+        if (photon >= 0 &&
+            (!photonBounce(B, depth, invCell, o, d, beta, lambda, rng) || ++depth >= c_k.maxPhotonDepth))
+            photon = -1;
     }
 }
 
@@ -726,26 +855,58 @@ __device__ __forceinline__ float toDisplay(float x) {
     return y <= 0.0031308f ? 12.92f * y : 1.055f * powf(y, 1.0f / 2.4f) - 0.055f;
 }
 
-__global__ void kResolve(Buffers B, int numPixels, float invPasses, float invPhotons,
-                         float exposure, int bgra, uchar4* out, float* hdr) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= numPixels) return;
+// Pixel i's radiance estimate: direct light averaged over the passes plus the gathered photons.
+__device__ __forceinline__ vec3 pixelRadiance(const Buffers& B, int i, float invPasses, float invPhotons) {
     const float4 ld = B.ld[i];
     const float4 tau = B.tau[i];
     const float r = B.radius[i];
     vec3 L = vec3(ld.x, ld.y, ld.z) * invPasses;
     if (r > 0.0f) L += vec3(tau.x, tau.y, tau.z) * (invPhotons / (kPi * r * r));
+    return L;
+}
+
+__device__ __forceinline__ uchar4 displayPixel(vec3 L, float exposure, bool bgra) {
+    const unsigned char cr = (unsigned char)(255.0f * toDisplay(L.x * exposure) + 0.5f);
+    const unsigned char cg = (unsigned char)(255.0f * toDisplay(L.y * exposure) + 0.5f);
+    const unsigned char cb = (unsigned char)(255.0f * toDisplay(L.z * exposure) + 0.5f);
+    return bgra ? make_uchar4(cb, cg, cr, 255) : make_uchar4(cr, cg, cb, 255);
+}
+
+__global__ void kResolve(Buffers B, int numPixels, float invPasses, float invPhotons,
+                         float exposure, int bgra, uchar4* out, float* hdr) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= numPixels) return;
+    const vec3 L = pixelRadiance(B, i, invPasses, invPhotons);
     if (hdr) {
         hdr[3 * i + 0] = L.x;
         hdr[3 * i + 1] = L.y;
         hdr[3 * i + 2] = L.z;
     }
-    if (out) {
-        const unsigned char cr = (unsigned char)(255.0f * toDisplay(L.x * exposure) + 0.5f);
-        const unsigned char cg = (unsigned char)(255.0f * toDisplay(L.y * exposure) + 0.5f);
-        const unsigned char cb = (unsigned char)(255.0f * toDisplay(L.z * exposure) + 0.5f);
-        out[i] = bgra ? make_uchar4(cb, cg, cr, 255) : make_uchar4(cr, cg, cb, 255);
+    if (out) out[i] = displayPixel(L, exposure, bgra != 0);
+}
+
+// Preview for the window: the image scaled to w x h on the GPU, so only the pixels that are
+// shown cross the PCIe bus and the CPU just copies them to the screen. Each output pixel averages
+// the image pixels it covers, weighted by the covered area, in linear radiance. BGRA.
+__global__ void kPreview(Buffers B, int W, int H, int w, int h, float invPasses, float invPhotons,
+                         float exposure, uchar4* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const float sx = (float)W / (float)w, sy = (float)H / (float)h;
+    const float x0 = x * sx, x1 = fminf(x0 + sx, (float)W);
+    const float y0 = y * sy, y1 = fminf(y0 + sy, (float)H);
+    vec3 sum(0.0f);
+    float wsum = 0.0f;
+    for (int py = (int)y0; py < H && (float)py < y1; ++py) {
+        const float wy = fminf((float)py + 1.0f, y1) - fmaxf((float)py, y0);
+        for (int px = (int)x0; px < W && (float)px < x1; ++px) {
+            const float wgt = wy * (fminf((float)px + 1.0f, x1) - fmaxf((float)px, x0));
+            sum += pixelRadiance(B, py * W + px, invPasses, invPhotons) * wgt;
+            wsum += wgt;
+        }
     }
+    out[y * w + x] = displayPixel(wsum > 0.0f ? sum * (1.0f / wsum) : sum, exposure, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -776,18 +937,34 @@ using namespace sppm;
 // ---------------------------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------------------------
+// Passes are queued without waiting for the GPU. Pass n waits only until pass n - kMaxInFlight
+// has finished: enough queued work that the GPU never waits for the CPU (for example while the
+// preview window draws), little enough that a camera move shows up quickly.
+constexpr int kMaxInFlight = 4;
+
 struct Renderer::Impl {
     RenderSettings rs;
     int W = 0, H = 0, numPixels = 0;
     unsigned hashSize = 0;
     Buffers B{};
-    size_t entryCapacity = 0;
     void* temp = nullptr;
     size_t tempBytes = 0;
     uchar4* image = nullptr;
     float* hdr = nullptr;
     int pass = 0;
     Constants k{};
+    int photonBlocks = 0;  // grid size of the persistent photon kernel
+    void* sceneTables = nullptr;  // see loadScene
+    size_t sceneBytes = 0;        // = shared memory per block for kernels that trace rays
+    cudaEvent_t passDone[kMaxInFlight] = {};
+    long long submitted = 0;  // passes queued since construction (not reset with the image)
+    // Window preview: scaled on the GPU, copied asynchronously into pinned host memory.
+    uchar4* previewDev = nullptr;
+    uint8_t* previewHost = nullptr;
+    size_t previewBytes = 0;
+    cudaEvent_t previewDone = nullptr;
+    bool previewPending = false;
+    int previewW = 0, previewH = 0;
 };
 
 Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new Impl) {
@@ -848,12 +1025,27 @@ Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new 
     }
     lights.back().cdf = 1.0f;
 
-    CUDA_CHECK(cudaMemcpyToSymbol(c_prims, scene.prims.data(), sizeof(Primitive) * scene.prims.size()));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_mats, scene.materials.data(), sizeof(Material) * scene.materials.size()));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_media, scene.media.data(), sizeof(Medium) * scene.media.size()));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_lights, lights.data(), sizeof(Light) * lights.size()));
-
     Constants& k = I.k;
+
+    // Scene tables, packed into one buffer of 16-byte words for loadScene.
+    std::vector<unsigned char> tables;
+    auto append = [&](const void* data, size_t bytes) {
+        const size_t offset = (tables.size() + 15) & ~size_t(15);
+        tables.resize(offset + bytes);
+        std::memcpy(tables.data() + offset, data, bytes);
+        return (int)offset;
+    };
+    append(scene.prims.data(), sizeof(Primitive) * scene.prims.size());
+    k.matOffset = append(scene.materials.data(), sizeof(Material) * scene.materials.size());
+    k.mediaOffset = append(scene.media.data(), sizeof(Medium) * scene.media.size());
+    k.lightOffset = append(lights.data(), sizeof(Light) * lights.size());
+    tables.resize((tables.size() + 15) & ~size_t(15));
+    I.sceneBytes = tables.size();
+    k.sceneWords = (int)(I.sceneBytes / 16);
+    CUDA_CHECK(cudaMalloc(&I.sceneTables, I.sceneBytes));
+    CUDA_CHECK(cudaMemcpy(I.sceneTables, tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
+    I.B.scene = static_cast<const float4*>(I.sceneTables);
+
     k.numPrims = (int)scene.prims.size();
     k.numLights = (int)lights.size();
     k.width = I.W;
@@ -884,12 +1076,13 @@ Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new 
     deviceAlloc(I.B.phi, np);
     deviceAlloc(I.B.maxRadius, 1);
     I.hashSize = 1;
-    while (I.hashSize < (unsigned)I.numPixels) I.hashSize <<= 1;
+    while (I.hashSize < (unsigned)I.numPixels || I.hashSize < 64u) I.hashSize <<= 1;
     I.B.hashMask = I.hashSize - 1;
     deviceAlloc(I.B.bucketCount, I.hashSize + 1);
     deviceAlloc(I.B.bucketStart, I.hashSize + 1);
-    I.entryCapacity = np * 8;
-    deviceAlloc(I.B.entries, I.entryCapacity);
+    deviceAlloc(I.B.entryPos, np * 8);  // a visible point overlaps at most 2x2x2 grid cells
+    deviceAlloc(I.B.entryVp, np * 8);
+    deviceAlloc(I.B.photonNext, 1);
     deviceAlloc(I.image, np);
 
     size_t scanBytes = 0, reduceBytes = 0;
@@ -899,11 +1092,29 @@ Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new 
     I.tempBytes = std::max(scanBytes, reduceBytes);
     CUDA_CHECK(cudaMalloc(&I.temp, I.tempBytes));
 
+    // The persistent photon kernel gets exactly as many blocks as the GPU runs at once.
+    int device = 0, sms = 0, perSM = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, kPhotons, 128, I.sceneBytes));
+    I.photonBlocks = std::max(1, std::min(sms * std::max(perSM, 1), (settings.photonsPerPass + 127) / 128));
+
+    for (cudaEvent_t& e : I.passDone)  // waiting on these sleeps instead of spinning a CPU core
+        CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync));
+    CUDA_CHECK(cudaEventCreateWithFlags(&I.previewDone, cudaEventDisableTiming));
+
     setCamera(scene.camera);  // uploads the constants and resets the accumulation
 }
 
 Renderer::~Renderer() {
     Impl& I = *m_;
+    cudaDeviceSynchronize();
+    for (cudaEvent_t e : I.passDone) cudaEventDestroy(e);
+    cudaEventDestroy(I.previewDone);
+    cudaFree(I.previewDev);
+    cudaFreeHost(I.previewHost);
+    cudaFree(I.B.photonNext);
+    cudaFree(I.sceneTables);
     cudaFree(I.B.ld);
     cudaFree(I.B.tau);
     cudaFree(I.B.radius);
@@ -914,7 +1125,8 @@ Renderer::~Renderer() {
     cudaFree(I.B.maxRadius);
     cudaFree(I.B.bucketCount);
     cudaFree(I.B.bucketStart);
-    cudaFree(I.B.entries);
+    cudaFree(I.B.entryPos);
+    cudaFree(I.B.entryVp);
     cudaFree(I.image);
     cudaFree(I.hdr);
     cudaFree(I.temp);
@@ -954,14 +1166,17 @@ void Renderer::reset() {
 
 void Renderer::renderPass() {
     Impl& I = *m_;
-    const int P = I.rs.photonsPerPass;
-    const dim3 tile(16, 8);
-    const dim3 tiles((I.W + tile.x - 1) / tile.x, (I.H + tile.y - 1) / tile.y);
     const int pixBlocks = (I.numPixels + 255) / 256;
 
-    kCamera<<<tiles, tile>>>(I.B, I.pass);
+    // Wait for the pass queued kMaxInFlight passes ago (usually long finished).
+    cudaEvent_t done = I.passDone[I.submitted % kMaxInFlight];
+    if (I.submitted >= kMaxInFlight) CUDA_CHECK(cudaEventSynchronize(done));
 
-    // Grid cell size = largest per-pixel radius.
+    const dim3 tile(16, 8);
+    const dim3 tiles((I.W + tile.x - 1) / tile.x, (I.H + tile.y - 1) / tile.y);
+    kCamera<<<tiles, tile, I.sceneBytes>>>(I.B, I.pass);
+
+    // Grid cell size = largest gather diameter.
     size_t bytes = I.tempBytes;
     CUDA_CHECK(cub::DeviceReduce::Max(I.temp, bytes, I.B.radius, I.B.maxRadius, I.numPixels));
     CUDA_CHECK(cudaMemsetAsync(I.B.bucketCount, 0, sizeof(int) * (I.hashSize + 1)));
@@ -969,19 +1184,63 @@ void Renderer::renderPass() {
     bytes = I.tempBytes;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(I.temp, bytes, I.B.bucketCount, I.B.bucketStart,
                                              (int)I.hashSize + 1));
-    int total = 0;
-    CUDA_CHECK(cudaMemcpy(&total, I.B.bucketStart + I.hashSize, sizeof(int), cudaMemcpyDeviceToHost));
-    if ((size_t)total > I.entryCapacity) {
-        CUDA_CHECK(cudaFree(I.B.entries));
-        I.entryCapacity = (size_t)total + (size_t)total / 4 + 1024;
-        deviceAlloc(I.B.entries, I.entryCapacity);
-    }
     kGridFill<<<pixBlocks, 256>>>(I.B, I.numPixels);
 
-    kPhotons<<<(P + 127) / 128, 128>>>(I.B, I.pass, P);
+    CUDA_CHECK(cudaMemsetAsync(I.B.photonNext, 0, sizeof(int)));
+    kPhotons<<<I.photonBlocks, 128, I.sceneBytes>>>(I.B, I.pass, I.rs.photonsPerPass);
     kUpdate<<<pixBlocks, 256>>>(I.B, I.numPixels, I.rs.alpha);
     CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(done));
+    // Under Windows' WDDM driver model, queued work can wait in the driver until something
+    // flushes it; a query hands it to the GPU right away.
+    cudaEventQuery(done);
     ++I.pass;
+    ++I.submitted;
+}
+
+void Renderer::synchronize() { CUDA_CHECK(cudaDeviceSynchronize()); }
+
+void Renderer::requestPreview(int w, int h, float exposure) {
+    Impl& I = *m_;
+    if (I.previewPending || w <= 0 || h <= 0) return;
+    const size_t bytes = (size_t)w * (size_t)h * 4;
+    if (bytes > I.previewBytes) {  // first preview, or the window grew
+        CUDA_CHECK(cudaFree(I.previewDev));
+        CUDA_CHECK(cudaFreeHost(I.previewHost));
+        I.previewDev = nullptr;
+        I.previewHost = nullptr;
+        I.previewBytes = 0;
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&I.previewDev), bytes));
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&I.previewHost), bytes, cudaHostAllocDefault));
+        I.previewBytes = bytes;
+    }
+    const float invPasses = I.pass > 0 ? 1.0f / (float)I.pass : 0.0f;
+    const double photons = photonsTraced();
+    const float invPhotons = photons > 0.0 ? (float)(1.0 / photons) : 0.0f;
+    const dim3 tile(16, 8);
+    const dim3 tiles((w + tile.x - 1) / tile.x, (h + tile.y - 1) / tile.y);
+    kPreview<<<tiles, tile>>>(I.B, I.W, I.H, w, h, invPasses, invPhotons, exposure, I.previewDev);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(I.previewHost, I.previewDev, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaEventRecord(I.previewDone));
+    cudaEventQuery(I.previewDone);  // submit now (see renderPass)
+    I.previewPending = true;
+    I.previewW = w;
+    I.previewH = h;
+}
+
+bool Renderer::previewPending() const { return m_->previewPending; }
+
+const uint8_t* Renderer::finishedPreview(int& w, int& h) {
+    Impl& I = *m_;
+    if (!I.previewPending) return nullptr;
+    const cudaError_t status = cudaEventQuery(I.previewDone);
+    if (status == cudaErrorNotReady) return nullptr;
+    CUDA_CHECK(status);
+    I.previewPending = false;
+    w = I.previewW;
+    h = I.previewH;
+    return I.previewHost;
 }
 
 int Renderer::passes() const { return m_->pass; }

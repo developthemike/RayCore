@@ -14,6 +14,7 @@ public:
         bool save = false;                 // S
         bool resetView = false;            // R
         bool quit = false;                 // Esc
+        bool resized = false;              // the client area changed size
     };
 
     PreviewWindow() = default;
@@ -25,6 +26,8 @@ public:
     bool isOpen() const;
     void pump();                // handle pending window messages without blocking
     void wait(int timeoutMs);   // sleep until input arrives or the timeout expires
+    void clientSize(int& width, int& height) const;  // drawable area, in pixels
+    // Shows a BGRA image, ideally clientSize() large (then it is copied without scaling).
     void present(const uint8_t* bgra, int width, int height);
     void setTitle(const char* title);
     Input takeInput();          // input accumulated since the previous call

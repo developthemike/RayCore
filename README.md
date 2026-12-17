@@ -99,10 +99,12 @@ build\raycore.exe --width 1920 --height 1080 --passes 5000 --out big.png
 The image is saved automatically when the pass count or time limit is reached. Moving the
 camera restarts the render.
 
-**Speed:** on an RTX 5090, one pass at 1024x1024 with 2M photons takes about 1.5 ms, which is
-roughly 1.3 billion photons per second. The default 2000 passes take about 3 seconds; slower
-GPUs scale accordingly. The bulb scene has about 60 surfaces and takes about 2.9 ms per pass,
-so 2000 passes take about 6 seconds.
+**Speed:** on an RTX 5090 with the default 2M photons per pass, one pass takes about 1.0 ms
+for the Cornell box (1024x1024) and 0.9 ms for the table (1280x720). The bulb has about 60
+surfaces and takes about 1.55 ms. That is 1.3 to 2.2 billion photons per second, so the
+default 2000 passes take 2 to 3 seconds. At 3840x2160 the bulb takes about 4.3 ms per pass.
+The preview window adds 2 to 4%. Slower GPUs scale accordingly. To see the GPU's load, use
+`nvidia-smi`: Task Manager's default 3D graph does not include CUDA work.
 
 ## How it works
 
@@ -119,10 +121,18 @@ light instead. Each progressive pass has four steps, each a set of CUDA kernels
    position, normal, throughput and search radius.
 2. **Grid build** (`kGridCount`, CUB scan, `kGridFill`): visible points are inserted into
    a hashed uniform grid, using a counting sort so each cell's entries are stored together.
-3. **Photon pass** (`kPhotons`): one thread per photon. Each photon is emitted from a light
-   and traced through the scene. At every diffuse bounce after the first, it adds its power to
-   the visible points whose radius contains it (atomics, using 128-bit vector atomics on
-   Hopper/Blackwell). Photons that passed through the glass ball or the water form the caustics.
+   A cell is twice as wide as the largest search radius, so each visible point overlaps at
+   most 8 cells. The grid's size is therefore known in advance, with no read-back to the CPU.
+   Neighbouring cells hash to neighbouring buckets, and threads of a warp that add to the
+   same bucket combine their atomics.
+3. **Photon pass** (`kPhotons`): each photon is emitted from a light and traced through the
+   scene. At every diffuse bounce after the first, it adds its power to the visible points
+   whose radius contains it (atomics, using 128-bit vector atomics on Hopper/Blackwell).
+   Photons that passed through the glass ball or the water form the caustics. Path lengths
+   vary a lot: about 3 bounces on average, but the longest of 32 photons often takes 12. So
+   instead of one thread per photon, the kernel runs just enough threads to fill the GPU.
+   Each warp fetches a new photon for every thread whose photon has ended, rather than
+   waiting for its longest path.
 4. **Update** (`kUpdate`): SPPM's progressive step shrinks each pixel's radius as photons
    accumulate. The estimate therefore converges to the exact solution: noise and blur both
    go to zero as passes increase.
@@ -148,10 +158,18 @@ Other details:
   sampled directly with shadow rays, and the two estimates are blended by multiple importance
   sampling.
 - **Geometry**: the scenes are a few dozen analytic surfaces (spheres, quads, disks and
-  quadrics of revolution such as cylinders, cones, spheroids and paraboloids). They are
-  stored in constant memory and tested in a flat loop. A group of surfaces, such as the
-  bulb's 46 parts, can sit behind a bounding sphere, and a warp skips the whole group when
-  none of its 32 rays come near it.
+  quadrics of revolution such as cylinders, cones, spheroids and paraboloids). Each thread
+  block copies them into shared memory and tests them in a flat loop. Constant memory would
+  be the obvious place, but it is slow when the threads of a warp read different entries,
+  as they do at every material and light lookup. A group of surfaces, such as the bulb's 46
+  parts, can sit behind a bounding sphere, and a warp skips the whole group when none of its
+  32 rays come near it.
+- **Keeping the GPU busy**: the program queues up to four passes ahead and reads nothing back
+  between passes, so the GPU never waits for the CPU. While it waits for the GPU, the CPU
+  thread sleeps instead of spinning. The preview is scaled to the window on the GPU and
+  copied back in the background. Every window update makes the Windows desktop compositor
+  share the GPU, so the preview refreshes 30 times a second right after a start or camera
+  move and slows to 4 times a second as the image settles.
 
 ## Code layout
 

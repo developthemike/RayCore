@@ -174,7 +174,6 @@ int run(const Options& opt) {
     Orbit orbit(scene.camera);
     double renderStart = now(), lastReport = -1.0, lastPresent = -1.0;
     bool done = false, saved = false, needPresent = false;
-    std::vector<uint8_t> frame;
 
     for (;;) {
         if (interactive) {
@@ -196,6 +195,7 @@ int run(const Options& opt) {
                 std::printf("\nexposure %.3f\n", exposure);
                 needPresent = true;
             }
+            if (in.resized) needPresent = true;
             if (in.save && renderer.passes() > 0 && saveImage(renderer, out, exposure)) {
                 std::printf("\nwrote %s (%d passes)\n", out.c_str(), renderer.passes());
                 saved = true;
@@ -206,10 +206,12 @@ int run(const Options& opt) {
             const double t = now() - renderStart;
             const bool finished = opt.seconds > 0.0 ? t >= opt.seconds : renderer.passes() >= opt.passes;
             if (finished) {
+                renderer.synchronize();  // passes are queued ahead: let the last ones finish
+                const double tEnd = now() - renderStart;
                 done = true;
                 std::printf("\rdone: %d passes, %.2f G photons in %.1f s (%.2f ms/pass)          \n",
-                            renderer.passes(), renderer.photonsTraced() * 1e-9, t,
-                            1000.0 * t / std::max(1, renderer.passes()));
+                            renderer.passes(), renderer.photonsTraced() * 1e-9, tEnd,
+                            1000.0 * tEnd / std::max(1, renderer.passes()));
                 if (saveImage(renderer, out, exposure)) std::printf("wrote %s\n", out.c_str());
                 saved = true;
                 needPresent = true;
@@ -229,22 +231,33 @@ int run(const Options& opt) {
         }
 
         if (interactive) {
-            const double t = now();
-            const bool refresh = !done && (renderer.passes() == 1 || t - lastPresent >= 1.0 / 30.0);
-            if (needPresent || refresh) {
-                renderer.readImage(frame, exposure, true);
-                window.present(frame.data(), renderer.width(), renderer.height());
+            // The preview is scaled to the window and copied back while the GPU keeps rendering;
+            // show it once it has arrived, then ask for the next one.
+            int pw = 0, ph = 0;
+            if (const uint8_t* px = renderer.finishedPreview(pw, ph)) {
+                window.present(px, pw, ph);
                 char status[64], title[256];
                 if (done) std::snprintf(status, sizeof(status), "done, %d passes", renderer.passes());
-                else std::snprintf(status, sizeof(status), "pass %d, %.1f s", renderer.passes(), t - renderStart);
+                else std::snprintf(status, sizeof(status), "pass %d, %.1f s", renderer.passes(), now() - renderStart);
                 std::snprintf(title, sizeof(title),
                               "RayCore - %s - %s - drag: orbit, wheel: zoom, +/-: exposure, S: save, R: reset",
                               scene.name.c_str(), status);
                 window.setTitle(title);
+            }
+            // Each window update makes the desktop compositor share the GPU with the render (about
+            // 4% at 30 updates a second), so refresh quickly while the image is changing fast and
+            // less often as it settles: 30 a second just after a start or camera move, down to 4.
+            const double t = now();
+            const double interval = std::clamp((t - renderStart) / 8.0, 1.0 / 30.0, 0.25);
+            const bool refresh = !done && (renderer.passes() == 1 || t - lastPresent >= interval);
+            if ((needPresent || refresh) && !renderer.previewPending()) {
+                int cw = 0, ch = 0;
+                window.clientSize(cw, ch);
+                renderer.requestPreview(cw, ch, exposure);
                 lastPresent = t;
                 needPresent = false;
             }
-            if (done) window.wait(50);  // idle until there is input
+            if (done) window.wait(renderer.previewPending() ? 1 : 50);  // idle until there is input
         }
     }
 
