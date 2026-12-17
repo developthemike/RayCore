@@ -1,0 +1,36 @@
+#pragma once
+// Minimal native preview window: shows the image while it converges and collects mouse and
+// keyboard input for an orbit camera. Implemented with Win32/GDI (no dependencies); on other
+// platforms create() returns false and the program simply renders to a file.
+
+#include <cstdint>
+
+class PreviewWindow {
+public:
+    struct Input {
+        float dragX = 0.0f, dragY = 0.0f;  // left-button drag since the last call, in pixels
+        float wheel = 0.0f;                // mouse wheel notches since the last call
+        int exposureSteps = 0;             // net presses of + / -
+        bool save = false;                 // S
+        bool resetView = false;            // R
+        bool quit = false;                 // Esc
+    };
+
+    PreviewWindow() = default;
+    ~PreviewWindow();
+    PreviewWindow(const PreviewWindow&) = delete;
+    PreviewWindow& operator=(const PreviewWindow&) = delete;
+
+    bool create(int width, int height, const char* title);
+    bool isOpen() const;
+    void pump();                // handle pending window messages without blocking
+    void wait(int timeoutMs);   // sleep until input arrives or the timeout expires
+    void present(const uint8_t* bgra, int width, int height);
+    void setTitle(const char* title);
+    Input takeInput();          // input accumulated since the previous call
+
+    struct Impl;
+
+private:
+    Impl* m_ = nullptr;
+};

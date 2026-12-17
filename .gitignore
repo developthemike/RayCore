@@ -1,0 +1,6 @@
+# CMake build folder
+/build/
+
+# Images written by raycore (by default <scene>.png in the current folder).
+# The README's images live in renders/ and are tracked.
+/*.png
