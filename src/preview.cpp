@@ -203,11 +203,16 @@ PreviewWindow::Input PreviewWindow::takeInput() {
     return in;
 }
 
-#else  // !_WIN32: no preview window, render to file only
+#elif !RAYCORE_HAVE_X11  // no preview window (preview_x11.cpp has the X11 one): render to file only
+
+#include <cstdio>
 
 struct PreviewWindow::Impl {};
 PreviewWindow::~PreviewWindow() {}
-bool PreviewWindow::create(int, int, const char*) { return false; }
+bool PreviewWindow::create(int, int, const char*) {
+    std::fprintf(stderr, "No preview window in this build (on Linux: install libx11-dev, then rebuild).\n");
+    return false;
+}
 bool PreviewWindow::isOpen() const { return false; }
 void PreviewWindow::pump() {}
 void PreviewWindow::wait(int) {}

@@ -1,7 +1,8 @@
 #pragma once
 // Minimal native preview window: shows the image while it converges and collects mouse and
-// keyboard input for an orbit camera. Implemented with Win32/GDI (no dependencies); on other
-// platforms create() returns false and the program simply renders to a file.
+// keyboard input for an orbit camera. Implemented with Win32/GDI on Windows (preview.cpp) and
+// with Xlib on Linux and other X11 systems (preview_x11.cpp). Where there is neither, or no
+// display to open, create() returns false and the program simply renders to a file.
 
 #include <cstdint>
 
