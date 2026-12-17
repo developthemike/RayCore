@@ -1,11 +1,15 @@
 #pragma once
-// Small vector, sampling, random-number and colour utilities shared by host and device code.
+// Small vector, sampling, random-number and colour utilities shared by host and CUDA device code.
+// (The OpenCL kernels in renderer_opencl.cl have their own copies.)
 
-#include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
 
+#if defined(__CUDACC__)
 #define HD __host__ __device__ __forceinline__
+#else  // host-only translation unit; a build without CUDA has no CUDA headers
+#define HD inline
+#endif
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kInvPi = 0.31830988618379067154f;

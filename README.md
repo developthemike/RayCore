@@ -1,9 +1,10 @@
 # RayCore
 
-A CUDA-accelerated ray tracer in C++ that renders **caustics**: the bright, focused patterns
-light makes after passing through a glass ball or a glass of water.
+A GPU ray tracer in C++ that renders **caustics**: the bright, focused patterns light makes
+after passing through a glass ball or a glass of water.
 
-It uses **Stochastic Progressive Photon Mapping** (SPPM; Hachisuka & Jensen 2009) running on the GPU.
+It uses **Stochastic Progressive Photon Mapping** (SPPM; Hachisuka & Jensen 2009) running on the
+GPU, with CUDA on NVIDIA GPUs or OpenCL on GPUs of any vendor.
 
 | `--scene cornell` | `--scene table` |
 |---|---|
@@ -35,17 +36,26 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
 - **Materials**: diffuse, glass/water, and metal from perfect mirror to glossy (GGX).
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
 - **Live preview window** (Windows): watch the image converge, orbit the camera, adjust exposure.
-- **No dependencies**: only the CUDA toolkit. The PNG writer and preview window are built in.
+- **Two GPU backends**: CUDA for NVIDIA GPUs, and OpenCL for GPUs of any vendor.
+- **No dependencies** beyond the CUDA toolkit or OpenCL. The PNG writer and preview window are
+  built in.
 
 ## Requirements
 
-- An NVIDIA GPU. CUDA 13 supports Turing (RTX 20-series) and newer.
-- CUDA Toolkit 12.x or 13.x.
 - CMake 3.24 or newer.
-- A C++17 host compiler: MSVC 2022+ on Windows, or GCC/Clang on Linux.
+- A C++17 compiler: MSVC 2022+ on Windows, or GCC/Clang on Linux.
+- At least one GPU backend:
+  - **CUDA**, for NVIDIA GPUs: CUDA Toolkit 12.x or 13.x. CUDA 13 supports Turing (RTX
+    20-series) and newer.
+  - **OpenCL**, for any GPU whose driver supports OpenCL 1.2 or newer: the OpenCL headers and
+    ICD loader to build, and the GPU's OpenCL driver to run. On Ubuntu that is
+    `opencl-headers` and `ocl-icd-opencl-dev`, plus `intel-opencl-icd` for Intel GPUs. On
+    Windows the CUDA toolkit includes the headers and loader, so a CUDA build has both backends.
 
-Tested on Windows 11 with an RTX 5090, CUDA 13.5 and Visual Studio 2026 (MSVC 19.52).
-The code is portable, but it has not been tested on Linux. On Linux the preview window is
+The CUDA backend was tested on Windows 11 with an RTX 5090, CUDA 13.5 and Visual Studio 2026
+(MSVC 19.52). It also builds on Linux with CUDA 13.5 and GCC 15, but has not been run there.
+The OpenCL backend was tested on Ubuntu 26.04 with GCC 15 and Intel's compute
+runtime 26.05, on an Intel Arc A550M and an Intel Iris Xe. On Linux the preview window is
 compiled out and the program renders straight to a PNG.
 
 ## Build
@@ -58,8 +68,22 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-The build targets the GPU in your machine (`CMAKE_CUDA_ARCHITECTURES=native`). To build for
-other GPUs, list their architectures, e.g. `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`.
+On Linux, for example Ubuntu with an Intel GPU:
+
+```bash
+sudo apt install cmake g++ opencl-headers ocl-icd-opencl-dev intel-opencl-icd
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+The build includes each backend whose toolkit it finds, and the configure step prints which.
+To require a backend or leave it out, pass `-DRAYCORE_CUDA=ON` or `OFF`, and likewise
+`-DRAYCORE_OPENCL`.
+
+The CUDA backend targets the GPU in your machine (`CMAKE_CUDA_ARCHITECTURES=native`). To build
+for other GPUs, list their architectures, e.g. `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. The
+OpenCL kernels are compiled by the GPU driver when the program starts; the build embeds their
+source in the executable.
 
 ## Run
 
@@ -69,7 +93,11 @@ build\raycore.exe --scene table                         # glass of water + cryst
 build\raycore.exe --scene bulb                          # red Christmas light on a white table
 build\raycore.exe --scene table --time 30 --no-window   # 30 seconds, no window
 build\raycore.exe --width 1920 --height 1080 --passes 5000 --out big.png
+build\raycore.exe --list-devices                        # the GPUs the renderer can use
+build\raycore.exe --backend opencl --device 1           # OpenCL, on the second device listed
 ```
+
+On Linux the program is `build/raycore`, with the same options.
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -84,6 +112,9 @@ build\raycore.exe --width 1920 --height 1080 --passes 5000 --out big.png
 | `--out FILE` | output PNG | `<scene>.png` |
 | `--save-every N` | also save every N passes | off |
 | `--no-window` | no preview window | window on (Windows) |
+| `--backend NAME` | `cuda` or `opencl` | CUDA if there is a CUDA GPU, else OpenCL |
+| `--device N` | OpenCL device, numbered as `--list-devices` shows them | the fastest GPU |
+| `--list-devices` | list the GPUs the renderer can use, then exit | - |
 
 **Preview window controls:**
 
@@ -106,14 +137,19 @@ default 2000 passes take 2 to 3 seconds. At 3840x2160 the bulb takes about 4.3 m
 The preview window adds 2 to 4%. Slower GPUs scale accordingly. To see the GPU's load, use
 `nvidia-smi`: Task Manager's default 3D graph does not include CUDA work.
 
+With OpenCL on an Intel Arc A550M laptop GPU, a pass takes about 10.8 ms for the Cornell box,
+10.6 ms for the table and 18.5 ms for the bulb, so the default 2000 passes take 21 to 37
+seconds. The integrated Iris Xe takes about 32 ms per pass for the Cornell box.
+
 ## How it works
 
 A standard path tracer struggles with caustics from small lights. A caustic is light that
 went from the lamp through glass onto a diffuse surface. A camera path can only find it by
 randomly bouncing off the floor, through the glass, and exactly into the small lamp. That
 almost never happens, so the result is noise. Photon mapping traces those paths from the
-light instead. Each progressive pass has four steps, each a set of CUDA kernels
-(`src/renderer.cu`):
+light instead. Each progressive pass has four steps, each a set of GPU kernels. The CUDA
+kernels in `src/renderer.cu` are described here; the OpenCL kernels in
+`src/renderer_opencl.cl` do the same, with the differences listed [below](#the-opencl-backend):
 
 1. **Camera pass** (`kCamera`): one thread per pixel follows the camera ray through mirrors,
    metal and glass, choosing reflection or refraction by Fresnel weight. It stops at the first
@@ -171,11 +207,43 @@ Other details:
   share the GPU, so the preview refreshes 30 times a second right after a start or camera
   move and slows to 4 times a second as the image settles.
 
+### The OpenCL backend
+
+The OpenCL kernels follow the CUDA kernels step for step and draw the same samples for the
+same seed. Their renders match the CUDA renders in `renders/` to within the rendering noise
+(PSNR 39 to 43 dB). The differences:
+
+- **CUB**: where the CUDA backend calls CUB (the largest radius, the prefix sum of the bucket
+  counts), the OpenCL backend runs its own reduction kernel and a three-kernel scan.
+- **Warps**: warp operations become sub-group operations, used where the device has them.
+  These are one atomic per sub-group to fetch photons (`cl_khr_subgroups`,
+  `cl_intel_subgroups` or OpenCL 3.0 sub-groups), skipping bounding groups together
+  (`cl_khr_subgroup_non_uniform_vote`) and float atomic adds (`cl_ext_float_atomics`).
+  Without them the kernels use plain OpenCL 1.2: one atomic per photon, each ray skips a group
+  on its own, and float adds by compare-and-swap. The start-up line names the features in use.
+  The environment variable `RAYCORE_OPENCL_PORTABLE=1` turns them off, to rule them out when a
+  driver misbehaves.
+- **Grid build**: each entry has its own atomic; there is no combining of a warp's atomics.
+  The scene tables go in local memory, OpenCL's name for shared memory.
+- **No 64-bit integers**: the sample sequences and the grid's cell hash are computed from
+  32-bit halves, with the same results. Many GPUs, Intel's among them, emulate 64-bit integer
+  arithmetic, which is slow, and Intel's compiler got it wrong: a carry out of a 64-bit
+  addition corrupted the high bits, and a ghost copy of the image appeared 255 pixels higher.
+- **Photon threads**: OpenCL cannot report how many threads a kernel can run at once, so the
+  number of work-items for the photon pass is estimated. On Intel GPUs the estimate is EUs ×
+  threads per EU × the widest sub-group; on other GPUs it is 2048 per compute unit.
+
 ## Code layout
 
 | File | Contents |
 |---|---|
-| `src/renderer.cu` / `renderer.h` | CUDA kernels (intersection, materials, SPPM passes) and the host driver |
+| `src/renderer.h` | The renderer interface, and `createRenderer`, which picks a backend |
+| `src/backends.cpp` / `backends.h` | Backend and device choice, `--list-devices` |
+| `src/gpu_data.cpp` / `gpu_data.h` | The scene tables and constants both backends upload |
+| `src/renderer.cu` | CUDA kernels (intersection, materials, SPPM passes) and the CUDA host driver |
+| `src/renderer_opencl.cl` | OpenCL kernels, the same steps as the CUDA kernels |
+| `src/renderer_opencl.cpp` | OpenCL host driver: device setup, kernel build, passes, preview |
+| `cmake/embed_text.cmake` | Embeds the OpenCL kernel source in the executable |
 | `src/scene.h`, `src/scenes.cpp` | Scene description, building helpers, the built-in scenes |
 | `src/vecmath.h` | Vector math, sampling, RNG, colour matching functions (host + device) |
 | `src/main.cpp` | Command line, render loop, orbit camera |

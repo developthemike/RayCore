@@ -1,4 +1,4 @@
-// RayCore: CUDA-accelerated progressive photon mapping with caustics.
+// RayCore: GPU progressive photon mapping with caustics (CUDA or OpenCL).
 
 #include "image_io.h"
 #include "preview.h"
@@ -28,11 +28,13 @@ struct Options {
     uint32_t seed = 1;
     int saveEvery = 0;
     bool window = true;
+    DeviceChoice device;
+    bool listDevices = false;
 };
 
 void printUsage() {
     std::printf(
-        "RayCore - CUDA ray tracer with caustics (stochastic progressive photon mapping)\n"
+        "RayCore - GPU ray tracer with caustics (stochastic progressive photon mapping)\n"
         "\n"
         "usage: raycore [options]\n"
         "  --scene NAME      scene to render: %s (default cornell)\n"
@@ -47,11 +49,15 @@ void printUsage() {
         "  --out FILE        output PNG (default <scene>.png)\n"
         "  --save-every N    also write the image every N passes\n"
         "  --no-window       render without the live preview window\n"
+        "  --backend NAME    cuda or opencl (default: cuda if there is a CUDA GPU, else opencl)\n"
+        "  --device N        OpenCL device to use, from --list-devices (default: the fastest GPU)\n"
+        "  --list-devices    list the GPUs the renderer can use, then exit\n"
         "  --help            show this message\n"
         "\n"
         "Preview window: drag = orbit, wheel = zoom, +/- = exposure, S = save, R = reset view,\n"
-        "Esc = quit. The image is saved automatically when the render completes.\n",
-        sceneList());
+        "Esc = quit. The image is saved automatically when the render completes.\n"
+        "Backends in this build: %s.\n",
+        sceneList(), backendsInBuild());
 }
 
 long long parseCount(const char* s) {
@@ -86,6 +92,23 @@ bool parseArgs(int argc, char** argv, Options& o) {
         else if (a == "--out") o.output = value();
         else if (a == "--save-every") o.saveEvery = std::atoi(value());
         else if (a == "--no-window") o.window = false;
+        else if (a == "--backend") {
+            const std::string b = value();
+            if (b == "cuda") o.device.backend = Backend::Cuda;
+            else if (b == "opencl") o.device.backend = Backend::OpenCL;
+            else {
+                std::fprintf(stderr, "unknown backend: %s (cuda or opencl)\n", b.c_str());
+                return false;
+            }
+        }
+        else if (a == "--device") {
+            o.device.device = std::atoi(value());
+            if (o.device.device < 0) {
+                std::fprintf(stderr, "--device must be 0 or more (see --list-devices)\n");
+                return false;
+            }
+        }
+        else if (a == "--list-devices") o.listDevices = true;
         else {
             std::fprintf(stderr, "unknown option: %s\n\n", a.c_str());
             printUsage();
@@ -138,11 +161,9 @@ bool saveImage(Renderer& r, const std::string& path, float exposure) {
 }
 
 int run(const Options& opt) {
-    int device = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-        std::fprintf(stderr, "No CUDA device available.\n");
-        return EXIT_FAILURE;
+    if (opt.listDevices) {
+        listDevices();
+        return EXIT_SUCCESS;
     }
 
     const Scene scene = buildScene(opt.scene);
@@ -155,13 +176,14 @@ int run(const Options& opt) {
     float exposure = scene.exposure * opt.exposure;
     const std::string out = opt.output.empty() ? scene.name + ".png" : opt.output;
 
-    std::printf("GPU: %s (compute %d.%d)\n", prop.name, prop.major, prop.minor);
+    const std::unique_ptr<Renderer> gpu = createRenderer(scene, rs, opt.device);
+    Renderer& renderer = *gpu;
+    std::printf("GPU: %s\n", renderer.deviceName().c_str());
     std::printf("Scene '%s', %dx%d, %d photons/pass, ", scene.name.c_str(), rs.width, rs.height,
                 rs.photonsPerPass);
     if (opt.seconds > 0.0) std::printf("%.1f s\n", opt.seconds);
     else std::printf("%d passes\n", opt.passes);
 
-    Renderer renderer(scene, rs);
     PreviewWindow window;
     const bool interactive = opt.window && window.create(rs.width, rs.height, "RayCore");
     if (interactive)

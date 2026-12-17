@@ -1,6 +1,8 @@
-// SPPM renderer: CUDA kernels and the host-side driver.
+// SPPM renderer: CUDA kernels and the host-side driver (the CUDA backend). The OpenCL backend's
+// kernels (renderer_opencl.cl) follow these step for step: a change here belongs there too.
 
-#include "renderer.h"
+#include "backends.h"
+#include "gpu_data.h"
 
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
@@ -26,29 +28,8 @@ constexpr float kRayEps = 2e-4f;  // offset of new ray origins along the surface
 constexpr float kTMin = 1e-6f;
 
 // ---------------------------------------------------------------------------------------------
-// Device-side scene data
+// Device-side scene data (Constants and the scene tables are built in gpu_data.cpp)
 // ---------------------------------------------------------------------------------------------
-struct GpuCamera {
-    vec3 pos, forward;
-    vec3 right, up;            // scaled so the image plane spans [-1,1]^2 at distance 1
-    vec3 rightUnit, upUnit;
-    float lensRadius, focusDist;
-};
-
-struct Constants {
-    GpuCamera cam;
-    int numPrims, numLights;
-    int width, height;
-    int maxCameraDepth, maxPhotonDepth;
-    float pixelAngle;          // radians per pixel
-    float initialRadiusPx;
-    vec3 spectralNorm;         // makes the wavelength->RGB weights average to 1 per channel
-    uint32_t seed;
-    unsigned long long alpha[6];  // Kronecker sequence generators
-    int sceneWords;            // size of the scene tables in 16-byte words
-    int matOffset, mediaOffset, lightOffset;  // byte offsets of the tables (primitives at 0)
-};
-
 __constant__ Constants c_k;
 
 // The scene tables (primitives, materials, media, lights) live in global memory, and every
@@ -912,19 +893,6 @@ __global__ void kPreview(Buffers B, int W, int H, int w, int h, float invPasses,
 // ---------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------
-
-// Generators of the d-dimensional Kronecker sequence based on the generalised golden ratio
-// phi_d, the positive root of x^(d+1) = x + 1 (Roberts 2018), in 0.64 fixed point.
-void kroneckerGenerators(int dims, unsigned long long* out) {
-    double phi = 2.0;
-    for (int i = 0; i < 128; ++i) phi = std::pow(1.0 + phi, 1.0 / (dims + 1));
-    double a = 1.0;
-    for (int k = 0; k < dims; ++k) {
-        a /= phi;
-        out[k] = (unsigned long long)((a - std::floor(a)) * 18446744073709551616.0);
-    }
-}
-
 template <typename T>
 void deviceAlloc(T*& ptr, size_t count) {
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ptr), sizeof(T) * std::max<size_t>(count, 1)));
@@ -937,12 +905,43 @@ using namespace sppm;
 // ---------------------------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------------------------
+namespace {
+
+class CudaRenderer final : public Renderer {
+public:
+    CudaRenderer(const Scene& scene, const RenderSettings& settings);
+    ~CudaRenderer() override;
+    CudaRenderer(const CudaRenderer&) = delete;
+    CudaRenderer& operator=(const CudaRenderer&) = delete;
+
+    std::string deviceName() const override;
+    void setCamera(const CameraDesc& camera) override;
+    void reset() override;
+    void renderPass() override;
+    void synchronize() override;
+    int passes() const override;
+    double photonsTraced() const override;
+    int width() const override;
+    int height() const override;
+    void readImage(std::vector<uint8_t>& pixels, float exposure, bool bgra) override;
+    void readRadiance(std::vector<float>& rgb) override;
+    void requestPreview(int w, int h, float exposure) override;
+    bool previewPending() const override;
+    const uint8_t* finishedPreview(int& w, int& h) override;
+
+private:
+    struct Impl;
+    Impl* m_;
+};
+
+}  // namespace
+
 // Passes are queued without waiting for the GPU. Pass n waits only until pass n - kMaxInFlight
 // has finished: enough queued work that the GPU never waits for the CPU (for example while the
 // preview window draws), little enough that a camera move shows up quickly.
 constexpr int kMaxInFlight = 4;
 
-struct Renderer::Impl {
+struct CudaRenderer::Impl {
     RenderSettings rs;
     int W = 0, H = 0, numPixels = 0;
     unsigned hashSize = 0;
@@ -967,103 +966,20 @@ struct Renderer::Impl {
     int previewW = 0, previewH = 0;
 };
 
-Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new Impl) {
+CudaRenderer::CudaRenderer(const Scene& scene, const RenderSettings& settings) : m_(new Impl) {
     Impl& I = *m_;
     I.rs = settings;
     I.W = settings.width;
     I.H = settings.height;
     I.numPixels = I.W * I.H;
-    if (I.W <= 0 || I.H <= 0) throw std::runtime_error("invalid image size");
-    if (scene.prims.size() > (size_t)kMaxPrims || scene.materials.size() > (size_t)kMaxMaterials ||
-        scene.media.size() > (size_t)kMaxMedia)
-        throw std::runtime_error("scene exceeds the fixed GPU table sizes");
-    if (scene.prims.empty() || scene.media.empty())
-        throw std::runtime_error("scene needs at least one primitive and one medium (air)");
-    for (size_t i = 0; i < scene.prims.size(); ++i) {
-        const Primitive& P = scene.prims[i];
-        if (P.type == PRIM_BOUND) {
-            if (P.skip < 0 || i + P.skip >= scene.prims.size())
-                throw std::runtime_error("bounding group extends past the last primitive");
-        } else if (P.material < 0 || P.material >= (int)scene.materials.size()) {
-            throw std::runtime_error("primitive refers to a missing material");
-        }
-    }
-    for (const Material& M : scene.materials)
-        if (M.mediumFront < 0 || M.mediumFront >= (int)scene.media.size() || M.mediumBack < 0 ||
-            M.mediumBack >= (int)scene.media.size())
-            throw std::runtime_error("material refers to a missing medium");
 
-    // Lights: every emissive primitive, chosen with probability proportional to emitted power.
-    std::vector<Light> lights;
-    double totalPower = 0.0;
-    for (size_t i = 0; i < scene.prims.size(); ++i) {
-        const Primitive& P = scene.prims[i];
-        if (P.type == PRIM_BOUND) continue;
-        const Material& M = scene.materials[P.material];
-        if (M.type != MAT_EMISSIVE) continue;
-        const bool cylinder = P.type == PRIM_QUADRIC && P.a == 0.0f && P.b == 0.0f && P.c > 0.0f;
-        if (P.type != PRIM_QUAD && P.type != PRIM_SPHERE && !cylinder)
-            throw std::runtime_error("light sources must be quads, spheres or cylinders");
-        Light L{};
-        L.prim = (int)i;
-        L.area = P.area;
-        L.Le = M.emission;
-        L.cosMax = M.cosMax;
-        L.cosInner = M.cosInner;
-        L.sin2Max = 1.0f - M.cosMax * M.cosMax;
-        L.pmf = luminance(L.Le) * L.area * kPi * L.sin2Max;
-        totalPower += L.pmf;
-        lights.push_back(L);
-    }
-    if (lights.empty() || totalPower <= 0.0) throw std::runtime_error("the scene has no lights");
-    if (lights.size() > (size_t)kMaxLights) throw std::runtime_error("too many lights");
-    float cdf = 0.0f;
-    for (Light& L : lights) {
-        L.pmf = (float)(L.pmf / totalPower);
-        cdf += L.pmf;
-        L.cdf = cdf;
-    }
-    lights.back().cdf = 1.0f;
-
-    Constants& k = I.k;
-
-    // Scene tables, packed into one buffer of 16-byte words for loadScene.
-    std::vector<unsigned char> tables;
-    auto append = [&](const void* data, size_t bytes) {
-        const size_t offset = (tables.size() + 15) & ~size_t(15);
-        tables.resize(offset + bytes);
-        std::memcpy(tables.data() + offset, data, bytes);
-        return (int)offset;
-    };
-    append(scene.prims.data(), sizeof(Primitive) * scene.prims.size());
-    k.matOffset = append(scene.materials.data(), sizeof(Material) * scene.materials.size());
-    k.mediaOffset = append(scene.media.data(), sizeof(Medium) * scene.media.size());
-    k.lightOffset = append(lights.data(), sizeof(Light) * lights.size());
-    tables.resize((tables.size() + 15) & ~size_t(15));
-    I.sceneBytes = tables.size();
-    k.sceneWords = (int)(I.sceneBytes / 16);
+    // Check the scene and pack its tables (gpu_data.cpp, shared with the OpenCL backend).
+    const GpuScene gs = prepareGpuScene(scene, settings);
+    I.k = gs.constants;
+    I.sceneBytes = gs.tables.size();
     CUDA_CHECK(cudaMalloc(&I.sceneTables, I.sceneBytes));
-    CUDA_CHECK(cudaMemcpy(I.sceneTables, tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(I.sceneTables, gs.tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
     I.B.scene = static_cast<const float4*>(I.sceneTables);
-
-    k.numPrims = (int)scene.prims.size();
-    k.numLights = (int)lights.size();
-    k.width = I.W;
-    k.height = I.H;
-    k.maxCameraDepth = settings.maxCameraDepth;
-    k.maxPhotonDepth = settings.maxPhotonDepth;
-    k.initialRadiusPx = settings.initialRadiusPx;
-    k.seed = settings.seed;
-
-    // Normalise the wavelength -> RGB weights so each channel averages to exactly 1.
-    vec3 sum(0.0f);
-    const int steps = 3500;
-    const float dl = (kLambdaMax - kLambdaMin) / steps;
-    for (int i = 0; i < steps; ++i) sum += wavelengthToRGB(kLambdaMin + (i + 0.5f) * dl) * dl;
-    const float range = kLambdaMax - kLambdaMin;
-    k.spectralNorm = vec3(range / sum.x, range / sum.y, range / sum.z);
-
-    kroneckerGenerators(6, k.alpha);
 
     // Buffers.
     const size_t np = (size_t)I.numPixels;
@@ -1106,7 +1022,7 @@ Renderer::Renderer(const Scene& scene, const RenderSettings& settings) : m_(new 
     setCamera(scene.camera);  // uploads the constants and resets the accumulation
 }
 
-Renderer::~Renderer() {
+CudaRenderer::~CudaRenderer() {
     Impl& I = *m_;
     cudaDeviceSynchronize();
     for (cudaEvent_t e : I.passDone) cudaEventDestroy(e);
@@ -1133,28 +1049,14 @@ Renderer::~Renderer() {
     delete m_;
 }
 
-void Renderer::setCamera(const CameraDesc& c) {
+void CudaRenderer::setCamera(const CameraDesc& c) {
     Impl& I = *m_;
-    const vec3 fwd = normalize(c.target - c.eye);
-    const vec3 right = normalize(cross(fwd, c.up));
-    const vec3 up = cross(right, fwd);
-    const float th = std::tan(0.5f * c.vfovDeg * kPi / 180.0f);
-    const float aspect = (float)I.W / (float)I.H;
-    GpuCamera& g = I.k.cam;
-    g.pos = c.eye;
-    g.forward = fwd;
-    g.right = right * (th * aspect);
-    g.up = up * th;
-    g.rightUnit = right;
-    g.upUnit = up;
-    g.lensRadius = c.lensRadius;
-    g.focusDist = c.focusDist > 0.0f ? c.focusDist : length(c.target - c.eye);
-    I.k.pixelAngle = 2.0f * th / (float)I.H;
+    setGpuCamera(I.k, c, I.W, I.H);
     CUDA_CHECK(cudaMemcpyToSymbol(c_k, &I.k, sizeof(Constants)));
     reset();
 }
 
-void Renderer::reset() {
+void CudaRenderer::reset() {
     Impl& I = *m_;
     const size_t np = (size_t)I.numPixels;
     CUDA_CHECK(cudaMemset(I.B.ld, 0, sizeof(float4) * np));
@@ -1164,7 +1066,7 @@ void Renderer::reset() {
     I.pass = 0;
 }
 
-void Renderer::renderPass() {
+void CudaRenderer::renderPass() {
     Impl& I = *m_;
     const int pixBlocks = (I.numPixels + 255) / 256;
 
@@ -1198,9 +1100,9 @@ void Renderer::renderPass() {
     ++I.submitted;
 }
 
-void Renderer::synchronize() { CUDA_CHECK(cudaDeviceSynchronize()); }
+void CudaRenderer::synchronize() { CUDA_CHECK(cudaDeviceSynchronize()); }
 
-void Renderer::requestPreview(int w, int h, float exposure) {
+void CudaRenderer::requestPreview(int w, int h, float exposure) {
     Impl& I = *m_;
     if (I.previewPending || w <= 0 || h <= 0) return;
     const size_t bytes = (size_t)w * (size_t)h * 4;
@@ -1229,9 +1131,9 @@ void Renderer::requestPreview(int w, int h, float exposure) {
     I.previewH = h;
 }
 
-bool Renderer::previewPending() const { return m_->previewPending; }
+bool CudaRenderer::previewPending() const { return m_->previewPending; }
 
-const uint8_t* Renderer::finishedPreview(int& w, int& h) {
+const uint8_t* CudaRenderer::finishedPreview(int& w, int& h) {
     Impl& I = *m_;
     if (!I.previewPending) return nullptr;
     const cudaError_t status = cudaEventQuery(I.previewDone);
@@ -1243,12 +1145,12 @@ const uint8_t* Renderer::finishedPreview(int& w, int& h) {
     return I.previewHost;
 }
 
-int Renderer::passes() const { return m_->pass; }
-double Renderer::photonsTraced() const { return (double)m_->pass * (double)m_->rs.photonsPerPass; }
-int Renderer::width() const { return m_->W; }
-int Renderer::height() const { return m_->H; }
+int CudaRenderer::passes() const { return m_->pass; }
+double CudaRenderer::photonsTraced() const { return (double)m_->pass * (double)m_->rs.photonsPerPass; }
+int CudaRenderer::width() const { return m_->W; }
+int CudaRenderer::height() const { return m_->H; }
 
-void Renderer::readImage(std::vector<uint8_t>& pixels, float exposure, bool bgra) {
+void CudaRenderer::readImage(std::vector<uint8_t>& pixels, float exposure, bool bgra) {
     Impl& I = *m_;
     const float invPasses = I.pass > 0 ? 1.0f / (float)I.pass : 0.0f;
     const double photons = photonsTraced();
@@ -1260,7 +1162,7 @@ void Renderer::readImage(std::vector<uint8_t>& pixels, float exposure, bool bgra
     CUDA_CHECK(cudaMemcpy(pixels.data(), I.image, pixels.size(), cudaMemcpyDeviceToHost));
 }
 
-void Renderer::readRadiance(std::vector<float>& rgb) {
+void CudaRenderer::readRadiance(std::vector<float>& rgb) {
     Impl& I = *m_;
     if (!I.hdr) deviceAlloc(I.hdr, (size_t)I.numPixels * 3);
     const float invPasses = I.pass > 0 ? 1.0f / (float)I.pass : 0.0f;
@@ -1271,4 +1173,45 @@ void Renderer::readRadiance(std::vector<float>& rgb) {
     CUDA_CHECK(cudaGetLastError());
     rgb.resize((size_t)I.numPixels * 3);
     CUDA_CHECK(cudaMemcpy(rgb.data(), I.hdr, sizeof(float) * rgb.size(), cudaMemcpyDeviceToHost));
+}
+
+std::string CudaRenderer::deviceName() const {
+    int device = 0;
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    return std::string(prop.name) + " (CUDA, compute " + std::to_string(prop.major) + "." +
+           std::to_string(prop.minor) + ")";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend entry points (backends.h)
+// ---------------------------------------------------------------------------------------------
+bool cudaDeviceAvailable(std::string* why) {
+    int count = 0;
+    const cudaError_t e = cudaGetDeviceCount(&count);
+    if (e == cudaSuccess && count > 0) return true;
+    if (why) *why = e == cudaSuccess ? "the CUDA runtime found no GPU" : cudaGetErrorString(e);
+    return false;
+}
+
+void listCudaDevices() {
+    std::string why;
+    if (!cudaDeviceAvailable(&why)) {
+        std::printf("CUDA: no devices (%s)\n", why.c_str());
+        return;
+    }
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    std::printf("CUDA devices (the renderer uses the first; CUDA_VISIBLE_DEVICES picks another):\n");
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) == cudaSuccess)
+            std::printf("  %s (compute %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor,
+                        prop.multiProcessorCount);
+    }
+}
+
+std::unique_ptr<Renderer> createCudaRenderer(const Scene& scene, const RenderSettings& settings) {
+    return std::make_unique<CudaRenderer>(scene, settings);
 }
