@@ -16,7 +16,7 @@
 struct PreviewWindow::Impl {
     HWND hwnd = nullptr;
     bool open = false;
-    bool dragging = false;
+    int dragging = 0;  // 0: no drag, 1: the camera, 2: the light
     int lastX = 0, lastY = 0;
     Input input;
     std::vector<uint8_t> frame;
@@ -76,23 +76,25 @@ struct PreviewWindow::Impl {
                 return 0;
             }
             case WM_LBUTTONDOWN:
-                self->dragging = true;
+            case WM_RBUTTONDOWN:
+                if (self->dragging) return 0;  // the other button is already dragging
+                self->dragging = msg == WM_RBUTTONDOWN || (wp & MK_SHIFT) ? 2 : 1;
                 self->lastX = (short)LOWORD(lp);
                 self->lastY = (short)HIWORD(lp);
                 SetCapture(hwnd);
                 return 0;
             case WM_LBUTTONUP:
-                self->dragging = false;
-                ReleaseCapture();
+            case WM_RBUTTONUP:
+                if (self->dragging) ReleaseCapture();  // ends the drag (WM_CAPTURECHANGED)
                 return 0;
             case WM_CAPTURECHANGED:
-                self->dragging = false;
+                self->dragging = 0;
                 return 0;
             case WM_MOUSEMOVE:
                 if (self->dragging) {
                     const int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
-                    self->input.dragX += (float)(x - self->lastX);
-                    self->input.dragY += (float)(y - self->lastY);
+                    (self->dragging == 2 ? self->input.lightDragX : self->input.dragX) += (float)(x - self->lastX);
+                    (self->dragging == 2 ? self->input.lightDragY : self->input.dragY) += (float)(y - self->lastY);
                     self->lastX = x;
                     self->lastY = y;
                 }
@@ -105,6 +107,7 @@ struct PreviewWindow::Impl {
                     case VK_ESCAPE: self->input.quit = true; break;
                     case 'S': self->input.save = true; break;
                     case 'R': self->input.resetView = true; break;
+                    case 'L': self->input.resetLight = true; break;
                     case VK_ADD:
                     case VK_OEM_PLUS: self->input.exposureSteps++; break;
                     case VK_SUBTRACT:

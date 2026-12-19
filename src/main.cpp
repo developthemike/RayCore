@@ -1,6 +1,7 @@
 // RayCore: GPU progressive photon mapping with caustics (CUDA or OpenCL).
 
 #include "image_io.h"
+#include "model.h"
 #include "preview.h"
 #include "renderer.h"
 #include "scene.h"
@@ -10,7 +11,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -18,6 +21,9 @@ namespace {
 
 struct Options {
     std::string scene = "cornell";
+    ModelOptions model;  // used when model.path is set
+    bool setLight = false;
+    float lightAzimuth = 0.0f, lightElevation = 0.0f;  // --light, degrees
     std::string output;
     int width = 0, height = 0;
     int passes = 2000;
@@ -38,6 +44,12 @@ void printUsage() {
         "\n"
         "usage: raycore [options]\n"
         "  --scene NAME      scene to render: %s (default cornell)\n"
+        "  --model FILE      render a model from a binary FBX file, lit in a studio, instead\n"
+        "  --model-up AXIS   the model's up axis if the file has it wrong: x, y, z, -x, -y, -z\n"
+        "  --model-turn DEG  turn the model about the vertical axis\n"
+        "  --light AZ,EL     direction of the main light in degrees: azimuth (0 = front,\n"
+        "                    90 = right, 180 = behind, -90 = left) and elevation above the\n"
+        "                    horizon. The program prints the scene's own at the start.\n"
         "  --width N         image width  (default depends on the scene)\n"
         "  --height N        image height (default depends on the scene)\n"
         "  --passes N        number of progressive passes (default 2000)\n"
@@ -54,8 +66,9 @@ void printUsage() {
         "  --list-devices    list the GPUs the renderer can use, then exit\n"
         "  --help            show this message\n"
         "\n"
-        "Preview window: drag = orbit, wheel = zoom, +/- = exposure, S = save, R = reset view,\n"
-        "Esc = quit. The image is saved automatically when the render completes.\n"
+        "Preview window: drag = orbit, wheel = zoom, right-drag or Shift+drag = move the light,\n"
+        "+/- = exposure, S = save, R = reset view, L = reset light, Esc = quit. The image is\n"
+        "saved automatically when the render completes.\n"
         "Backends in this build: %s.\n",
         sceneList(), backendsInBuild());
 }
@@ -81,6 +94,26 @@ bool parseArgs(int argc, char** argv, Options& o) {
         };
         if (a == "--help" || a == "-h") { printUsage(); std::exit(EXIT_SUCCESS); }
         else if (a == "--scene") o.scene = value();
+        else if (a == "--model") o.model.path = value();
+        else if (a == "--model-up") o.model.up = value();
+        else if (a == "--model-turn") o.model.turnDeg = (float)std::atof(value());
+        else if (a == "--light") {
+            const std::string v = value();
+            const char* s = v.c_str();
+            char* end = nullptr;
+            o.lightAzimuth = std::strtof(s, &end);
+            bool ok = end != s && *end == ',';
+            if (ok) {
+                s = end + 1;
+                o.lightElevation = std::strtof(s, &end);
+                ok = end != s && *end == '\0';
+            }
+            if (!ok || !std::isfinite(o.lightAzimuth) || !std::isfinite(o.lightElevation)) {
+                std::fprintf(stderr, "--light needs AZIMUTH,ELEVATION in degrees, e.g. --light -60,30\n");
+                return false;
+            }
+            o.setLight = true;
+        }
         else if (a == "--width") o.width = std::atoi(value());
         else if (a == "--height") o.height = std::atoi(value());
         else if (a == "--passes") o.passes = std::atoi(value());
@@ -166,7 +199,17 @@ int run(const Options& opt) {
         return EXIT_SUCCESS;
     }
 
-    const Scene scene = buildScene(opt.scene);
+    const Scene baseScene = opt.model.path.empty() ? buildScene(opt.scene) : buildModelScene(opt.model);
+    Scene scene = baseScene;  // with the main light where --light or the preview window put it
+    float lightAz = 0.0f, lightEl = 0.0f;
+    const bool movableLight = lightDirection(baseScene, lightAz, lightEl);
+    const float baseAz = lightAz, baseEl = lightEl;
+    if (opt.setLight) {
+        if (!movableLight) throw std::runtime_error("this scene has no light that --light can move");
+        lightAz = opt.lightAzimuth;
+        lightEl = opt.lightElevation;
+        placeLights(baseScene, scene, lightAz, lightEl);
+    }
     RenderSettings rs;
     rs.width = opt.width > 0 ? opt.width : scene.width;
     rs.height = opt.height > 0 ? opt.height : scene.height;
@@ -183,11 +226,13 @@ int run(const Options& opt) {
                 rs.photonsPerPass);
     if (opt.seconds > 0.0) std::printf("%.1f s\n", opt.seconds);
     else std::printf("%d passes\n", opt.passes);
+    if (movableLight) std::printf("Light: --light %.0f,%.0f\n", lightAz, lightEl);
 
     PreviewWindow window;
     const bool interactive = opt.window && window.create(rs.width, rs.height, "RayCore");
     if (interactive)
-        std::printf("Preview: drag = orbit, wheel = zoom, +/- = exposure, S = save, R = reset, Esc = quit\n");
+        std::printf("Preview: drag = orbit, wheel = zoom, right-drag or Shift+drag = move the light, "
+                    "+/- = exposure, S = save, R = reset view, L = reset light, Esc = quit\n");
 
     using Clock = std::chrono::steady_clock;
     const auto programStart = Clock::now();
@@ -212,6 +257,20 @@ int run(const Options& opt) {
                 renderStart = now();
                 done = saved = false;
             }
+            const bool dragLight = in.lightDragX != 0.0f || in.lightDragY != 0.0f;
+            if (movableLight && (dragLight || in.resetLight)) {
+                // Sideways turns the light about the vertical axis (a light behind the model
+                // follows the mouse), up and down raise and lower it.
+                const float oldAz = lightAz, oldEl = lightEl;
+                lightAz = in.resetLight ? baseAz : lightAz - 0.3f * in.lightDragX;
+                lightEl = in.resetLight ? baseEl : lightEl - 0.3f * in.lightDragY;
+                placeLights(baseScene, scene, lightAz, lightEl);
+                if (lightAz != oldAz || lightEl != oldEl) {
+                    renderer.updateLights(scene);
+                    renderStart = now();
+                    done = saved = false;
+                }
+            }
             if (in.exposureSteps != 0) {
                 exposure *= std::pow(2.0f, 0.5f * (float)in.exposureSteps);
                 std::printf("\nexposure %.3f\n", exposure);
@@ -235,6 +294,8 @@ int run(const Options& opt) {
                             renderer.passes(), renderer.photonsTraced() * 1e-9, tEnd,
                             1000.0 * tEnd / std::max(1, renderer.passes()));
                 if (saveImage(renderer, out, exposure)) std::printf("wrote %s\n", out.c_str());
+                if (movableLight && (lightAz != baseAz || lightEl != baseEl))
+                    std::printf("light moved: --light %.0f,%.0f\n", lightAz, lightEl);
                 saved = true;
                 needPresent = true;
                 if (!interactive) break;
@@ -258,11 +319,15 @@ int run(const Options& opt) {
             int pw = 0, ph = 0;
             if (const uint8_t* px = renderer.finishedPreview(pw, ph)) {
                 window.present(px, pw, ph);
-                char status[64], title[256];
+                char status[96], title[320];
                 if (done) std::snprintf(status, sizeof(status), "done, %d passes", renderer.passes());
                 else std::snprintf(status, sizeof(status), "pass %d, %.1f s", renderer.passes(), now() - renderStart);
+                if (movableLight)
+                    std::snprintf(status + std::strlen(status), sizeof(status) - std::strlen(status),
+                                  " - light %.0f,%.0f", lightAz, lightEl);
                 std::snprintf(title, sizeof(title),
-                              "RayCore - %s - %s - drag: orbit, wheel: zoom, +/-: exposure, S: save, R: reset",
+                              "RayCore - %s - %s - drag: orbit, right-drag: light, wheel: zoom, +/-: exposure, "
+                              "S: save, R/L: reset view/light",
                               scene.name.c_str(), status);
                 window.setTitle(title);
             }

@@ -59,6 +59,9 @@ add_executable(raycore
   src/backends.cpp
   src/gpu_data.cpp
   src/scenes.cpp
+  src/light_rig.cpp
+  src/fbx.cpp
+  src/model.cpp
   src/image_io.cpp
   src/preview.cpp
 )

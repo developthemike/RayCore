@@ -468,6 +468,11 @@ static Scene cornellScene() {
     // fall forward, toward the camera.
     const float ls = 0.3f;
     const vec3 lc(0.0f, 1.995f, -0.6f);
+    s.lightRig.mode = LightRig::Ceiling;  // it slides across the ceiling, seen from the floor
+    s.lightRig.prims = {(int)s.prims.size()};
+    s.lightRig.pivot = vec3(0.0f, 0.0f, 0.1f);
+    s.lightRig.lo = vec3(-1.0f + 0.5f * ls + 0.02f, 0.0f, -1.0f + 0.5f * ls + 0.02f);
+    s.lightRig.hi = vec3(1.0f - 0.5f * ls - 0.02f, 2.0f, zf - 0.5f * ls - 0.02f);
     s.addQuad(lc - vec3(0.5f * ls, 0.0f, 0.5f * ls), vec3(ls, 0, 0), vec3(0, 0, ls), lamp);
 
     s.addSphere(vec3(-0.45f, 0.301f, 0.05f), 0.3f, flintAir);
@@ -525,6 +530,11 @@ static Scene tableScene() {
     vec3 t, b;
     makeBasis(n, t, b);  // right-handed: cross(t, b) = n
     const float ls = 0.12f;
+    s.lightRig.mode = LightRig::Orbit;
+    s.lightRig.prims = {(int)s.prims.size()};
+    s.lightRig.pivot = aim;
+    s.lightRig.lo = vec3(-R + 0.1f, 0.1f, -R + 0.1f);
+    s.lightRig.hi = vec3(R - 0.1f, H - 0.1f, R - 0.1f);
     s.addQuad(lightPos - t * (0.5f * ls) - b * (0.5f * ls), t * ls, b * ls, sun);
 
     s.addGlassOfWater(vec3(0.0f, 0.001f, 0.0f), 0.25f, 0.29f, 0.85f, 0.02f, 0.08f, 0.6f,
@@ -591,6 +601,11 @@ static Scene bulbScene() {
         const float az = azimuthDeg * kPi / 180.0f, el = elevationDeg * kPi / 180.0f;
         return vec3(std::sin(az) * std::cos(el), std::sin(el), std::cos(az) * std::cos(el));
     };
+    s.lightRig.mode = LightRig::Orbit;  // the key light and the softbox move together
+    s.lightRig.prims = {(int)s.prims.size(), (int)s.prims.size() + 1};
+    s.lightRig.pivot = aim;
+    s.lightRig.lo = vec3(-R + 0.1f, 0.1f, -R + 0.1f);
+    s.lightRig.hi = vec3(R - 0.1f, H - 0.1f, R - 0.1f);
     panel(aim + dir(-40.0f, 45.0f) * 3.5f, 0.08f, 0.08f, key);
     panel(aim + dir(-50.0f, 40.0f) * 3.2f, 0.8f, 0.8f, softbox);
     panel(aim + dir(130.0f, 10.0f) * 2.4f, 0.25f, 1.2f, strip);

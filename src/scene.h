@@ -1,10 +1,10 @@
 #pragma once
 // Scene description shared by the host (scene construction) and the GPU (rendering).
 //
-// Geometry is a short list of analytic surfaces. Every surface has a geometric normal that
-// defines its "front" side. A dielectric surface names the medium on each side (for example
-// "air in front, glass behind"). That makes nested media such as glass/water/air interfaces
-// exact, with no medium stack.
+// Geometry is a short list of analytic surfaces, plus optional triangle meshes (imported
+// models, see model.h). Every surface has a geometric normal that defines its "front" side. A
+// dielectric surface names the medium on each side (for example "air in front, glass behind").
+// That makes nested media such as glass/water/air interfaces exact, with no medium stack.
 
 #include "vecmath.h"
 
@@ -21,9 +21,10 @@ enum PrimType : int {
 enum MatType : int { MAT_DIFFUSE = 0, MAT_MIRROR = 1, MAT_DIELECTRIC = 2, MAT_EMISSIVE = 3 };
 
 constexpr int kMaxPrims = 128;
-constexpr int kMaxMaterials = 32;
-constexpr int kMaxMedia = 8;
+constexpr int kMaxMaterials = 64;
+constexpr int kMaxMedia = 32;
 constexpr int kMaxLights = 16;
+constexpr int kMaxTriangles = 1 << 24;
 
 struct Primitive {
     int type;
@@ -41,6 +42,15 @@ struct Primitive {
     float y0;   // quadric clip range along the axis: y0 <= y <= y1
     float y1;
     float area; // emitters: surface area
+};
+
+// A triangle of a mesh. Its front side is the side its vertex normals point to (the order of
+// its corners does not matter), so a closed glass mesh with outward normals has the glass
+// behind its surface. The vertex normals are interpolated for shading.
+struct Triangle {
+    vec3 p[3];
+    vec3 n[3];
+    int material;
 };
 
 struct Material {
@@ -84,12 +94,35 @@ struct CameraDesc {
     float focusDist;   // 0 = distance from eye to target
 };
 
+// The scene's main light, which the preview window and --light can move: one or more of its
+// emitting primitives, moved together, and a pivot point they are seen from. The light's
+// direction is an azimuth and an elevation as seen from the pivot. See placeLights.
+struct LightRig {
+    enum Mode : int {
+        None = 0,
+        // The lights turn about the pivot and keep facing it. Where that would take them out of
+        // the box lo..hi (the room), they come closer and shrink in proportion, and spotlight
+        // cones widen to cover the same area, so the light on the pivot looks the same.
+        Orbit = 1,
+        // A ceiling lamp: the lights slide, without turning, to where the direction from the
+        // pivot meets their height, with their centre kept within lo..hi in x and z.
+        Ceiling = 2,
+    };
+    int mode = None;
+    std::vector<int> prims;  // the first one's centre gives the light's direction
+    vec3 pivot = vec3(0.0f);
+    vec3 lo = vec3(0.0f), hi = vec3(0.0f);
+    float minElevationDeg = 5.0f;
+};
+
 struct Scene {
     std::string name;
     std::vector<Primitive> prims;
+    std::vector<Triangle> triangles;  // meshes; they cannot emit light
     std::vector<Material> materials;
     std::vector<Medium> media;
     CameraDesc camera{};
+    LightRig lightRig;
     int width = 1024;
     int height = 1024;
     float exposure = 1.0f;
@@ -145,3 +178,15 @@ struct Scene {
 
 Scene buildScene(const std::string& name);
 const char* sceneList();  // human-readable list of scene names
+
+// Light directions are given in degrees. Azimuth: 0 = from the front (+z, where the cameras
+// start), 90 = from the right (+x), 180 = from behind, -90 = from the left. Elevation: above
+// the horizon, 90 = straight above the pivot.
+//
+// The direction of the scene's main light, from the pivot. False if it has no light rig.
+bool lightDirection(const Scene& scene, float& azimuthDeg, float& elevationDeg);
+// Moves the main light of 'base' to the given direction, writing its primitives and materials
+// into 'scene', a copy of 'base' (only those entries change, so the copy is made once). The
+// direction is first limited to what the rig allows (elevation range, ceiling bounds);
+// azimuthDeg and elevationDeg return where the light ended up.
+void placeLights(const Scene& base, Scene& scene, float& azimuthDeg, float& elevationDeg);

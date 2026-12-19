@@ -296,6 +296,7 @@ public:
 
     std::string deviceName() const override { return deviceName_; }
     void setCamera(const CameraDesc& camera) override;
+    void updateLights(const Scene& scene) override;
     void reset() override;
     void renderPass() override;
     void synchronize() override { CL_CHECK(clFinish(queue_.get())); }
@@ -336,6 +337,7 @@ private:
     Constants k_{};
     size_t sceneBytes_ = 0;
     Mem tables_, constants_;
+    Mem bvhNodes_, tris_, triNormals_;  // triangle meshes (a placeholder word when there are none)
     Mem ld_, tau_, radius_, vpPos_, vpNrm_, vpW_, phi_, maxRadius_, photonNext_;
     unsigned hashSize_ = 0;
     int scanTiles_ = 0;
@@ -402,6 +404,14 @@ OpenCLRenderer::OpenCLRenderer(const Scene& scene, const RenderSettings& setting
 
     tables_ = buffer(sceneBytes_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, gs.tables.data());
     constants_ = buffer(sizeof(Constants), CL_MEM_READ_ONLY);
+    const cl_float4 placeholder{};
+    auto meshBuffer = [&](const void* data, size_t bytes) {
+        return bytes > 0 ? buffer(bytes, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, data)
+                         : buffer(sizeof(placeholder), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &placeholder);
+    };
+    bvhNodes_ = meshBuffer(gs.bvh.data(), sizeof(GpuBvhNode) * gs.bvh.size());
+    tris_ = meshBuffer(gs.triangles.data(), sizeof(GpuTriangle) * gs.triangles.size());
+    triNormals_ = meshBuffer(gs.normals.data(), sizeof(GpuTriNormals) * gs.normals.size());
     ld_ = buffer(sizeof(cl_float4) * np);
     tau_ = buffer(sizeof(cl_float4) * np);
     radius_ = buffer(sizeof(cl_float) * np);
@@ -575,6 +585,17 @@ void OpenCLRenderer::setCamera(const CameraDesc& c) {
     reset();
 }
 
+void OpenCLRenderer::updateLights(const Scene& scene) {
+    Constants k = k_;
+    const std::vector<unsigned char> tables = packSceneTables(scene, k);
+    if (tables.size() != sceneBytes_ || k.numLights != k_.numLights)
+        throw std::runtime_error("updateLights: the scene's tables changed shape");
+    // Blocking, on the in-order queue: it runs after the passes already queued.
+    CL_CHECK(clEnqueueWriteBuffer(queue_.get(), tables_.get(), CL_TRUE, 0, sceneBytes_, tables.data(), 0,
+                                  nullptr, nullptr));
+    reset();
+}
+
 void OpenCLRenderer::reset() {
     const size_t np = (size_t)numPixels_;
     zero(ld_, sizeof(cl_float4) * np);
@@ -593,7 +614,8 @@ void OpenCLRenderer::renderPass() {
         done.reset();
     }
 
-    setArgs(kCamera_, tables_, LocalBytes{sceneBytes_}, constants_, ld_, radius_, vpPos_, vpNrm_, vpW_, pass_);
+    setArgs(kCamera_, tables_, LocalBytes{sceneBytes_}, constants_, bvhNodes_, tris_, triNormals_, ld_, radius_,
+            vpPos_, vpNrm_, vpW_, pass_);
     run2D(kCamera_, (size_t)W_, (size_t)H_, 16, 8);
 
     // Grid cell size = largest gather diameter.
@@ -616,8 +638,8 @@ void OpenCLRenderer::renderPass() {
     run(kGridFill_, (size_t)numPixels_, pixelGroup_);
 
     zero(photonNext_, sizeof(cl_int));
-    setArgs(kPhotons_, tables_, LocalBytes{sceneBytes_}, constants_, maxRadius_, bucketStart_, entryPos_,
-            entryVp_, vpNrm_, phi_, hashSize_ - 1, photonNext_, pass_, rs_.photonsPerPass);
+    setArgs(kPhotons_, tables_, LocalBytes{sceneBytes_}, constants_, bvhNodes_, tris_, triNormals_, maxRadius_,
+            bucketStart_, entryPos_, entryVp_, vpNrm_, phi_, hashSize_ - 1, photonNext_, pass_, rs_.photonsPerPass);
     run(kPhotons_, photonGroups_ * kPhotonGroup, kPhotonGroup);
     setArgs(kUpdate_, phi_, tau_, radius_, vpW_, numPixels_, rs_.alpha);
     run(kUpdate_, (size_t)numPixels_, pixelGroup_, done.replace());

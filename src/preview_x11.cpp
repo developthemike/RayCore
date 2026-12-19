@@ -40,7 +40,7 @@ struct PreviewWindow::Impl {
     GC gc = nullptr;
     Atom wmProtocols = 0, wmDelete = 0, netWmName = 0, utf8String = 0;
     bool open = false;
-    bool dragging = false;
+    int dragging = 0;  // 0: no drag, 1: the camera, 2: the light
     int lastX = 0, lastY = 0;
     int width = 0, height = 0;  // client area
     Input input;
@@ -94,8 +94,8 @@ struct PreviewWindow::Impl {
                 }
                 break;
             case ButtonPress:
-                if (e.xbutton.button == Button1) {
-                    dragging = true;
+                if ((e.xbutton.button == Button1 || e.xbutton.button == Button3) && !dragging) {
+                    dragging = e.xbutton.button == Button3 || (e.xbutton.state & ShiftMask) ? 2 : 1;
                     lastX = e.xbutton.x;
                     lastY = e.xbutton.y;
                 } else if (e.xbutton.button == Button4) {  // wheel away from the user
@@ -105,12 +105,12 @@ struct PreviewWindow::Impl {
                 }
                 break;
             case ButtonRelease:
-                if (e.xbutton.button == Button1) dragging = false;
+                if (e.xbutton.button == Button1 || e.xbutton.button == Button3) dragging = 0;
                 break;
             case MotionNotify:
                 if (dragging) {
-                    input.dragX += (float)(e.xmotion.x - lastX);
-                    input.dragY += (float)(e.xmotion.y - lastY);
+                    (dragging == 2 ? input.lightDragX : input.dragX) += (float)(e.xmotion.x - lastX);
+                    (dragging == 2 ? input.lightDragY : input.dragY) += (float)(e.xmotion.y - lastY);
                     lastX = e.xmotion.x;
                     lastY = e.xmotion.y;
                 }
@@ -127,6 +127,7 @@ struct PreviewWindow::Impl {
                 if (is(XK_Escape)) input.quit = true;
                 else if (is(XK_s) || is(XK_S)) input.save = true;
                 else if (is(XK_r) || is(XK_R)) input.resetView = true;
+                else if (is(XK_l) || is(XK_L)) input.resetLight = true;
                 else if (is(XK_plus) || is(XK_equal) || is(XK_KP_Add)) input.exposureSteps++;
                 else if (is(XK_minus) || is(XK_underscore) || is(XK_KP_Subtract)) input.exposureSteps--;
                 break;
@@ -206,7 +207,7 @@ bool PreviewWindow::create(int width, int height, const char* title) {
     attrs.background_pixel = 0;  // black until the first frame
     attrs.border_pixel = 0;
     attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
-                       ButtonReleaseMask | Button1MotionMask;
+                       ButtonReleaseMask | Button1MotionMask | Button3MotionMask;
     I.win = XCreateWindow(I.dpy, root, 0, 0, (unsigned)I.width, (unsigned)I.height, 0, I.depth, InputOutput,
                           I.visual, CWColormap | CWBackPixel | CWBorderPixel | CWEventMask, &attrs);
     I.gc = XCreateGC(I.dpy, I.win, 0, nullptr);

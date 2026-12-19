@@ -80,6 +80,15 @@ struct Buffers {
     unsigned int hashMask;
 };
 
+// Triangle meshes (gpu_data.h): the hierarchy's nodes (2 words each), the triangles (3 words
+// each) and their vertex normals (3 words each), in global memory.
+struct MeshData {
+    const float4* nodes;
+    const float4* tris;
+    const float4* normals;
+};
+__constant__ MeshData c_mesh;
+
 // ---------------------------------------------------------------------------------------------
 // Ray / surface intersection
 // ---------------------------------------------------------------------------------------------
@@ -195,10 +204,82 @@ __device__ __forceinline__ vec3 surfaceNormal(const Primitive& P, vec3 hp) {
     return P.flip ? -n : n;
 }
 
-// The scene is a few dozen analytic surfaces, so a flat loop is enough. A bounding sphere
+// Distance at which the ray enters box [lo, hi] (0 if it starts inside), or kInf if it misses the
+// box or enters it beyond tMax. inv = 1 / d, kept finite.
+__device__ __forceinline__ float boxEntry(float4 lo, float4 hi, vec3 o, vec3 inv, float tMax) {
+    const float x0 = (lo.x - o.x) * inv.x, x1 = (hi.x - o.x) * inv.x;
+    const float y0 = (lo.y - o.y) * inv.y, y1 = (hi.y - o.y) * inv.y;
+    const float z0 = (lo.z - o.z) * inv.z, z1 = (hi.z - o.z) * inv.z;
+    const float tNear = fmaxf(fmaxf(fminf(x0, x1), fminf(y0, y1)), fmaxf(fminf(z0, z1), 0.0f));
+    const float tFar = fminf(fminf(fmaxf(x0, x1), fmaxf(y0, y1)), fminf(fmaxf(z0, z1), tMax));
+    return tNear <= tFar ? tNear : kInf;
+}
+
+__device__ __forceinline__ float safeInverse(float x) {
+    return 1.0f / (fabsf(x) > 1e-20f ? x : copysignf(1e-20f, x));
+}
+
+// Moller-Trumbore ray / triangle test.
+__device__ __forceinline__ float hitTriangle(int tri, vec3 o, vec3 d, float tMax) {
+    const float4 a = __ldg(&c_mesh.tris[3 * tri]);
+    const float4 b = __ldg(&c_mesh.tris[3 * tri + 1]);
+    const float4 c = __ldg(&c_mesh.tris[3 * tri + 2]);
+    const vec3 e1(b.x, b.y, b.z), e2(c.x, c.y, c.z);
+    const vec3 pv = cross(d, e2);
+    const float det = dot(e1, pv);
+    if (fabsf(det) < 1e-30f) return kInf;
+    const float inv = 1.0f / det;
+    const vec3 s = o - vec3(a.x, a.y, a.z);
+    const float u = dot(s, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return kInf;
+    const vec3 q = cross(s, e1);
+    const float v = dot(d, q) * inv;
+    if (v < 0.0f || u + v > 1.0f) return kInf;
+    const float t = dot(e2, q) * inv;
+    return t > kTMin && t < tMax ? t : kInf;
+}
+
+// Walks the mesh hierarchy, nearer child first, for the closest triangle hit before tMax (or, with
+// kAnyHit, the first one found). Returns the triangle (-1: none) and shortens tMax to its distance.
+template <bool kAnyHit>
+__device__ int traceMesh(vec3 o, vec3 d, float& tMax) {
+    const vec3 inv(safeInverse(d.x), safeInverse(d.y), safeInverse(d.z));
+    const float4* nodes = c_mesh.nodes;
+    if (boxEntry(__ldg(&nodes[0]), __ldg(&nodes[1]), o, inv, tMax) == kInf) return -1;
+    int stack[kBvhMaxDepth + 4];
+    int sp = 0, node = 0, hit = -1;
+    for (;;) {
+        const int first = __float_as_int(__ldg(&nodes[2 * node]).w);
+        const int count = __float_as_int(__ldg(&nodes[2 * node + 1]).w);
+        if (count > 0) {
+            for (int i = first; i < first + count; ++i) {
+                const float t = hitTriangle(i, o, d, tMax);
+                if (t < tMax) {
+                    tMax = t;
+                    hit = i;
+                    if (kAnyHit) return hit;
+                }
+            }
+        } else {
+            const float t0 = boxEntry(__ldg(&nodes[2 * first]), __ldg(&nodes[2 * first + 1]), o, inv, tMax);
+            const float t1 = boxEntry(__ldg(&nodes[2 * first + 2]), __ldg(&nodes[2 * first + 3]), o, inv, tMax);
+            if (t0 < kInf || t1 < kInf) {
+                if (t0 < kInf && t1 < kInf) stack[sp++] = t0 <= t1 ? first + 1 : first;
+                node = (t0 <= t1) ? first : first + 1;
+                continue;
+            }
+        }
+        if (sp == 0) break;
+        node = stack[--sp];
+    }
+    return hit;
+}
+
+// The analytic surfaces are a few dozen, so a flat loop is enough. A bounding sphere
 // (PRIM_BOUND) lets a warp skip the group of primitives behind it when no ray of the warp comes
 // near it. Skipping only when the whole warp agrees keeps every thread on the same primitive,
-// so the shared-memory reads stay broadcasts.
+// so the shared-memory reads stay broadcasts. Meshes come after them, through their hierarchy.
+// A hit on triangle t is reported as prim = -2 - t (see surfaceAt).
 __device__ __forceinline__ bool traceClosest(vec3 o, vec3 d, float& tHit, int& prim) {
     float tBest = kInf;
     int best = -1;
@@ -212,9 +293,13 @@ __device__ __forceinline__ bool traceClosest(vec3 o, vec3 d, float& tHit, int& p
         const float t = intersectPrim(P, o, d, tBest);
         if (t < tBest) { tBest = t; best = i; }
     }
+    if (c_k.numTris > 0) {
+        const int tri = traceMesh<false>(o, d, tBest);
+        if (tri >= 0) best = -2 - tri;
+    }
     tHit = tBest;
     prim = best;
-    return best >= 0;
+    return best != -1;
 }
 
 __device__ __forceinline__ bool occluded(vec3 o, vec3 d, float tMax) {
@@ -227,7 +312,38 @@ __device__ __forceinline__ bool occluded(vec3 o, vec3 d, float tMax) {
         }
         if (intersectPrim(P, o, d, tMax) < tMax) return true;
     }
-    return false;
+    return c_k.numTris > 0 && traceMesh<true>(o, d, tMax) >= 0;
+}
+
+// The surface traceClosest found at p: its material, its geometric normal n (which defines its
+// front side) and the normal to shade with, ns: the interpolated vertex normals on a triangle,
+// turned to n's side; n itself on analytic surfaces.
+__device__ __forceinline__ int surfaceAt(int prim, vec3 p, vec3& n, vec3& ns) {
+    if (prim >= 0) {
+        const Primitive& P = primAt(prim);
+        n = ns = surfaceNormal(P, p);
+        return P.material;
+    }
+    const int tri = -2 - prim;
+    const float4 a = __ldg(&c_mesh.tris[3 * tri]);
+    const float4 b = __ldg(&c_mesh.tris[3 * tri + 1]);
+    const float4 c = __ldg(&c_mesh.tris[3 * tri + 2]);
+    const vec3 e1(b.x, b.y, b.z), e2(c.x, c.y, c.z);
+    const vec3 g = cross(e1, e2);
+    const float g2 = dot(g, g);
+    n = g * rsqrtf(g2);
+    // Barycentric coordinates of p: p = v0 + u e1 + v e2.
+    const vec3 s = p - vec3(a.x, a.y, a.z);
+    const float u = dot(cross(s, e2), g) / g2, v = dot(cross(e1, s), g) / g2;
+    const float4 n0 = __ldg(&c_mesh.normals[3 * tri]);
+    const float4 n1 = __ldg(&c_mesh.normals[3 * tri + 1]);
+    const float4 n2 = __ldg(&c_mesh.normals[3 * tri + 2]);
+    const float w = 1.0f - u - v;
+    const vec3 m(w * n0.x + u * n1.x + v * n2.x, w * n0.y + u * n1.y + v * n2.y, w * n0.z + u * n1.z + v * n2.z);
+    const float m2 = dot(m, m);
+    ns = m2 > 0.0f ? m * rsqrtf(m2) : n;
+    if (dot(ns, n) <= 0.0f) ns = n;
+    return __float_as_int(a.w);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -259,11 +375,12 @@ __device__ __forceinline__ float iorAt(const Medium& m, float lambda) {
 
 // Smooth dielectric interface: Fresnel-weighted choice between reflection and refraction.
 // kRadiance = true for camera paths (radiance is scaled by (n_i/n_t)^2 when refracted),
-// false for photons (flux is not).
+// false for photons (flux is not). nf is the geometric normal on the side the ray came from, which
+// the new ray starts off; sf the shading normal on that side, which the directions follow.
 template <bool kRadiance>
 __device__ __forceinline__ void scatterDielectric(const Material& M, bool front, vec3 p, vec3 nf,
-                                                  vec3& o, vec3& d, vec3& beta, float& lambda,
-                                                  Rng& rng) {
+                                                  vec3 sf, vec3& o, vec3& d, vec3& beta,
+                                                  float& lambda, Rng& rng) {
     const Medium& mi = mediumAt(front ? M.mediumFront : M.mediumBack);
     const Medium& mt = mediumAt(front ? M.mediumBack : M.mediumFront);
     if (lambda == 0.0f && (mi.cauchyB > 0.0f || mt.cauchyB > 0.0f)) {
@@ -275,7 +392,8 @@ __device__ __forceinline__ void scatterDielectric(const Material& M, bool front,
     }
     const float etaI = iorAt(mi, lambda), etaT = iorAt(mt, lambda);
     const float eta = etaI / etaT;
-    const float cosI = -dot(d, nf);
+    const vec3 s = dot(d, sf) < 0.0f ? sf : nf;  // a shading normal facing away from d is no use
+    const float cosI = -dot(d, s);
     const float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
     float F = 1.0f, cosT = 0.0f;  // total internal reflection unless proven otherwise
     if (sin2T < 1.0f) {
@@ -285,10 +403,10 @@ __device__ __forceinline__ void scatterDielectric(const Material& M, bool front,
         F = 0.5f * (rs * rs + rp * rp);
     }
     if (rng.next() < F) {
-        d = normalize(d + nf * (2.0f * cosI));
+        d = normalize(d + s * (2.0f * cosI));
         o = p + nf * kRayEps;
     } else {
-        d = normalize(d * eta + nf * (eta * cosI - cosT));
+        d = normalize(d * eta + s * (eta * cosI - cosT));
         o = p - nf * kRayEps;
         if (kRadiance) beta *= eta * eta;
     }
@@ -309,11 +427,12 @@ __device__ __forceinline__ float ggxG1(float a, float c) {
 // normal itself for a perfect mirror). Returns false if the path ends (reflected under the
 // surface). The weight f cos / pdf = tint G1(i) G1(o) (i.m) / ((i.n)(m.n)) is the same for camera
 // paths and photons, since the BRDF is symmetric. 'pdf' receives the solid-angle density of
-// the new direction (0 for a perfect mirror).
-__device__ __forceinline__ bool reflectMetal(const Material& M, vec3 p, vec3 nf, vec3& o, vec3& d,
-                                             vec3& beta, float& pdf, Rng& rng) {
+// the new direction (0 for a perfect mirror). The microfacets are distributed around the shading
+// normal sf; the new ray starts off the geometric normal nf and must leave on its side.
+__device__ __forceinline__ bool reflectMetal(const Material& M, vec3 p, vec3 nf, vec3 sf, vec3& o,
+                                             vec3& d, vec3& beta, float& pdf, Rng& rng) {
     const vec3 wi = -d;
-    vec3 m = nf;
+    vec3 m = sf;
     const float a = M.roughness;
     if (a > 0.0f) {
         const float u1 = rng.next(), u2 = rng.next();
@@ -322,17 +441,17 @@ __device__ __forceinline__ bool reflectMetal(const Material& M, vec3 p, vec3 nf,
         const float sinT = sqrtf(fmaxf(0.0f, 1.0f - cosT * cosT));
         const float phi = 2.0f * kPi * u2;
         vec3 t, b;
-        makeBasis(nf, t, b);
-        m = t * (sinT * cosf(phi)) + b * (sinT * sinf(phi)) + nf * cosT;
+        makeBasis(sf, t, b);
+        m = t * (sinT * cosf(phi)) + b * (sinT * sinf(phi)) + sf * cosT;
     }
     const float im = dot(wi, m);
     const vec3 wo = m * (2.0f * im) - wi;
-    const float in = dot(wi, nf), on = dot(wo, nf);
-    if (im <= 0.0f || in <= 0.0f || on <= 0.0f) return false;
+    const float in = dot(wi, sf), on = dot(wo, sf);
+    if (im <= 0.0f || in <= 0.0f || on <= 0.0f || dot(wo, nf) <= 0.0f) return false;
     float w = 1.0f;
     pdf = 0.0f;
     if (a > 0.0f) {
-        const float mn = dot(m, nf);
+        const float mn = dot(m, sf);
         w = ggxG1(a, in) * ggxG1(a, on) * im / (in * mn);
         pdf = ggxD(a, mn) * mn / (4.0f * im);
     }
@@ -391,8 +510,9 @@ __device__ __forceinline__ bool shadowed(vec3 p, vec3 nf, vec3 lp, vec3 ln) {
 }
 
 // Next-event estimation: one shadow ray to a point on a light. Light that reaches p only
-// through glass is blocked here; it arrives via photons instead (that is the caustic).
-__device__ vec3 directLight(vec3 p, vec3 nf, float uSel, float u1, float u2) {
+// through glass is blocked here; it arrives via photons instead (that is the caustic). The light
+// must be above the geometric surface (normal nf); the shading normal sf gives the cosine.
+__device__ vec3 directLight(vec3 p, vec3 nf, vec3 sf, float uSel, float u1, float u2) {
     const Light& L = lightAt(selectLight(uSel));
     vec3 lp, ln;
     sampleLightSurface(primAt(L.prim), u1, u2, lp, ln);
@@ -401,9 +521,9 @@ __device__ vec3 directLight(vec3 p, vec3 nf, float uSel, float u1, float u2) {
     if (dist2 < 1e-10f) return vec3(0.0f);
     const float dist = sqrtf(dist2);
     wi = wi * (1.0f / dist);
-    const float cosS = dot(wi, nf);
+    const float cosS = dot(wi, sf);
     const float cosL = -dot(wi, ln);
-    if (cosS <= 0.0f || cosL <= L.cosMax) return vec3(0.0f);
+    if (cosS <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L.cosMax) return vec3(0.0f);
     if (shadowed(p, nf, lp, ln)) return vec3(0.0f);
     const float falloff = spotFalloff(cosL, L.cosMax, L.cosInner);
     return L.Le * (falloff * cosS * cosL * L.area / (dist2 * L.pmf));
@@ -420,7 +540,7 @@ __device__ __forceinline__ float lightPdf(int prim, float dist, float cosL) {
 // Next-event estimation on rough metal, combined with the BRDF-sampled bounce by the power
 // heuristic. Without it small bright lights would show up in glossy reflections only when a
 // randomly reflected ray happens to hit them, i.e. as fireflies.
-__device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 wo, Rng& rng) {
+__device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 sf, vec3 wo, Rng& rng) {
     const Light& L = lightAt(selectLight(rng.next()));
     vec3 lp, ln;
     sampleLightSurface(primAt(L.prim), rng.next(), rng.next(), lp, ln);
@@ -429,10 +549,10 @@ __device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 wo, Rng& r
     if (dist2 < 1e-10f) return vec3(0.0f);
     const float dist = sqrtf(dist2);
     wi = wi * (1.0f / dist);
-    const float cosI = dot(wi, nf), cosO = dot(wo, nf), cosL = -dot(wi, ln);
-    if (cosI <= 0.0f || cosO <= 0.0f || cosL <= L.cosMax) return vec3(0.0f);
+    const float cosI = dot(wi, sf), cosO = dot(wo, sf), cosL = -dot(wi, ln);
+    if (cosI <= 0.0f || cosO <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L.cosMax) return vec3(0.0f);
     const vec3 h = normalize(wi + wo);
-    const float hn = dot(h, nf);
+    const float hn = dot(h, sf);
     if (hn <= 0.0f) return vec3(0.0f);
     const float a = M.roughness;
     const float D = ggxD(a, hn);
@@ -579,12 +699,12 @@ __global__ void kCamera(Buffers B, int pass) {
         float t;
         int prim;
         if (!traceClosest(o, d, t, prim)) break;
-        const Primitive& P = primAt(prim);
-        const Material& M = matAt(P.material);
         const vec3 p = o + d * t;
-        const vec3 n = surfaceNormal(P, p);
+        vec3 n, ns;
+        const Material& M = matAt(surfaceAt(prim, p, n, ns));
         const bool front = dot(d, n) < 0.0f;
         const vec3 nf = front ? n : -n;
+        const vec3 sf = front ? ns : -ns;
         pathLen += t;
         absorb(M, front, t, beta);
 
@@ -602,7 +722,7 @@ __global__ void kCamera(Buffers B, int pass) {
         }
         if (M.type == MAT_DIFFUSE) {
             const vec3 f = albedoAt(M, p) * kInvPi;
-            L += beta * f * directLight(p, nf, rng.next(), ld(4), ld(5));
+            L += beta * f * directLight(p, nf, sf, rng.next(), ld(4), ld(5));
             float r = B.radius[pix];
             if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
                 r = fmaxf(c_k.initialRadiusPx * c_k.pixelAngle * pathLen, 1e-5f);
@@ -615,11 +735,11 @@ __global__ void kCamera(Buffers B, int pass) {
             break;
         }
         if (M.type == MAT_MIRROR) {
-            if (M.roughness > 0.0f) L += beta * glossyDirect(M, p, nf, -d, rng);
-            if (!reflectMetal(M, p, nf, o, d, beta, misPdf, rng)) break;
+            if (M.roughness > 0.0f) L += beta * glossyDirect(M, p, nf, sf, -d, rng);
+            if (!reflectMetal(M, p, nf, sf, o, d, beta, misPdf, rng)) break;
         } else {
             misPdf = 0.0f;
-            scatterDielectric<true>(M, front, p, nf, o, d, beta, lambda, rng);
+            scatterDielectric<true>(M, front, p, nf, sf, o, d, beta, lambda, rng);
         }
     }
 
@@ -730,12 +850,12 @@ __device__ __forceinline__ bool photonBounce(const Buffers& B, int depth, float 
     float t;
     int prim;
     if (!traceClosest(o, d, t, prim)) return false;
-    const Primitive& P = primAt(prim);
-    const Material& M = matAt(P.material);
     const vec3 p = o + d * t;
-    const vec3 n = surfaceNormal(P, p);
+    vec3 n, ns;
+    const Material& M = matAt(surfaceAt(prim, p, n, ns));
     const bool front = dot(d, n) < 0.0f;
     const vec3 nf = front ? n : -n;
+    const vec3 sf = front ? ns : -ns;
     absorb(M, front, t, beta);
 
     if (M.type == MAT_EMISSIVE) return false;
@@ -754,9 +874,9 @@ __device__ __forceinline__ bool photonBounce(const Buffers& B, int depth, float 
     }
     if (M.type == MAT_MIRROR) {
         float pdf;
-        return reflectMetal(M, p, nf, o, d, beta, pdf, rng);
+        return reflectMetal(M, p, nf, sf, o, d, beta, pdf, rng);
     }
-    scatterDielectric<false>(M, front, p, nf, o, d, beta, lambda, rng);
+    scatterDielectric<false>(M, front, p, nf, sf, o, d, beta, lambda, rng);
     return true;
 }
 
@@ -916,6 +1036,7 @@ public:
 
     std::string deviceName() const override;
     void setCamera(const CameraDesc& camera) override;
+    void updateLights(const Scene& scene) override;
     void reset() override;
     void renderPass() override;
     void synchronize() override;
@@ -955,6 +1076,9 @@ struct CudaRenderer::Impl {
     int photonBlocks = 0;  // grid size of the persistent photon kernel
     void* sceneTables = nullptr;  // see loadScene
     size_t sceneBytes = 0;        // = shared memory per block for kernels that trace rays
+    void* meshNodes = nullptr;    // see MeshData
+    void* meshTris = nullptr;
+    void* meshNormals = nullptr;
     cudaEvent_t passDone[kMaxInFlight] = {};
     long long submitted = 0;  // passes queued since construction (not reset with the image)
     // Window preview: scaled on the GPU, copied asynchronously into pinned host memory.
@@ -980,6 +1104,18 @@ CudaRenderer::CudaRenderer(const Scene& scene, const RenderSettings& settings) :
     CUDA_CHECK(cudaMalloc(&I.sceneTables, I.sceneBytes));
     CUDA_CHECK(cudaMemcpy(I.sceneTables, gs.tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
     I.B.scene = static_cast<const float4*>(I.sceneTables);
+    MeshData mesh{};
+    if (!gs.triangles.empty()) {
+        auto upload = [](void*& dst, const void* src, size_t bytes) {
+            CUDA_CHECK(cudaMalloc(&dst, bytes));
+            CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+            return static_cast<const float4*>(dst);
+        };
+        mesh.nodes = upload(I.meshNodes, gs.bvh.data(), sizeof(GpuBvhNode) * gs.bvh.size());
+        mesh.tris = upload(I.meshTris, gs.triangles.data(), sizeof(GpuTriangle) * gs.triangles.size());
+        mesh.normals = upload(I.meshNormals, gs.normals.data(), sizeof(GpuTriNormals) * gs.normals.size());
+    }
+    CUDA_CHECK(cudaMemcpyToSymbol(c_mesh, &mesh, sizeof(MeshData)));
 
     // Buffers.
     const size_t np = (size_t)I.numPixels;
@@ -1031,6 +1167,9 @@ CudaRenderer::~CudaRenderer() {
     cudaFreeHost(I.previewHost);
     cudaFree(I.B.photonNext);
     cudaFree(I.sceneTables);
+    cudaFree(I.meshNodes);
+    cudaFree(I.meshTris);
+    cudaFree(I.meshNormals);
     cudaFree(I.B.ld);
     cudaFree(I.B.tau);
     cudaFree(I.B.radius);
@@ -1053,6 +1192,17 @@ void CudaRenderer::setCamera(const CameraDesc& c) {
     Impl& I = *m_;
     setGpuCamera(I.k, c, I.W, I.H);
     CUDA_CHECK(cudaMemcpyToSymbol(c_k, &I.k, sizeof(Constants)));
+    reset();
+}
+
+void CudaRenderer::updateLights(const Scene& scene) {
+    Impl& I = *m_;
+    Constants k = I.k;
+    const std::vector<unsigned char> tables = packSceneTables(scene, k);
+    if (tables.size() != I.sceneBytes || k.numLights != I.k.numLights)
+        throw std::runtime_error("updateLights: the scene's tables changed shape");
+    // Synchronous and on the default stream, so it runs after the passes already queued.
+    CUDA_CHECK(cudaMemcpy(I.sceneTables, tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
     reset();
 }
 

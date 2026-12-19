@@ -98,7 +98,12 @@ typedef struct {
     uint2 alpha[6];  // the host's 64-bit generators, as (low, high) words
     int sceneWords;
     int matOffset, mediaOffset, lightOffset;
+    int numTris, numBvhNodes;
 } Constants;
+
+// Triangle meshes (gpu_data.h): GpuBvhNode is two float4s (lo, first | hi, count), GpuTriangle
+// three (v0, material | e1 | e2) and GpuTriNormals three (n0 | n1 | n2).
+#define kBvhMaxDepth 60
 
 // A struct that differs from the host's fails the build here (negative array size), rather than
 // misreading the scene.
@@ -205,10 +210,15 @@ typedef struct {
     __local const Medium* media;
     __local const Light* lights;
     __constant Constants* k;
+    __global const float4* nodes;    // triangle meshes, in global memory
+    __global const float4* tris;
+    __global const float4* normals;
 } Scene;
 
 // Every work-item of the work-group calls this before it touches the scene.
-static inline Scene loadScene(__global const float4* tables, __local float4* s, __constant Constants* k) {
+static inline Scene loadScene(__global const float4* tables, __local float4* s, __constant Constants* k,
+                              __global const float4* nodes, __global const float4* tris,
+                              __global const float4* normals) {
     const int tid = (int)(get_local_id(0) + get_local_size(0) * get_local_id(1));
     const int n = (int)(get_local_size(0) * get_local_size(1));
     for (int i = tid; i < k->sceneWords; i += n) s[i] = tables[i];
@@ -219,6 +229,9 @@ static inline Scene loadScene(__global const float4* tables, __local float4* s, 
     S.media = (__local const Medium*)((__local const uchar*)s + k->mediaOffset);
     S.lights = (__local const Light*)((__local const uchar*)s + k->lightOffset);
     S.k = k;
+    S.nodes = nodes;
+    S.tris = tris;
+    S.normals = normals;
     return S;
 }
 
@@ -352,6 +365,68 @@ static inline float3 surfaceNormal(__local const Primitive* P, float3 hp) {
 #define SKIP_GROUP(miss) (miss)
 #endif
 
+static inline float boxEntry(float4 lo, float4 hi, float3 o, float3 inv, float tMax) {
+    const float3 t0 = (lo.xyz - o) * inv, t1 = (hi.xyz - o) * inv;
+    const float3 a = fmin(t0, t1), b = fmax(t0, t1);
+    const float tNear = fmax(fmax(a.x, a.y), fmax(a.z, 0.0f));
+    const float tFar = fmin(fmin(b.x, b.y), fmin(b.z, tMax));
+    return tNear <= tFar ? tNear : kInf;
+}
+
+static inline float safeInverse(float x) { return 1.0f / (fabs(x) > 1e-20f ? x : copysign(1e-20f, x)); }
+
+static inline float hitTriangle(const Scene* S, int tri, float3 o, float3 d, float tMax) {
+    const float4 a = S->tris[3 * tri], b = S->tris[3 * tri + 1], c = S->tris[3 * tri + 2];
+    const float3 e1 = b.xyz, e2 = c.xyz;
+    const float3 pv = cross(d, e2);
+    const float det = dot(e1, pv);
+    if (fabs(det) < 1e-30f) return kInf;
+    const float inv = 1.0f / det;
+    const float3 s = o - a.xyz;
+    const float u = dot(s, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return kInf;
+    const float3 q = cross(s, e1);
+    const float v = dot(d, q) * inv;
+    if (v < 0.0f || u + v > 1.0f) return kInf;
+    const float t = dot(e2, q) * inv;
+    return t > kTMin && t < tMax ? t : kInf;
+}
+
+// CUDA: traceMesh<kAnyHit>.
+static int traceMesh(const Scene* S, float3 o, float3 d, float* tMax, bool anyHit) {
+    const float3 inv = (float3)(safeInverse(d.x), safeInverse(d.y), safeInverse(d.z));
+    __global const float4* nodes = S->nodes;
+    if (boxEntry(nodes[0], nodes[1], o, inv, *tMax) == kInf) return -1;
+    int stack[kBvhMaxDepth + 4];
+    int sp = 0, node = 0, hit = -1;
+    for (;;) {
+        const int first = as_int(nodes[2 * node].w);
+        const int count = as_int(nodes[2 * node + 1].w);
+        if (count > 0) {
+            for (int i = first; i < first + count; ++i) {
+                const float t = hitTriangle(S, i, o, d, *tMax);
+                if (t < *tMax) {
+                    *tMax = t;
+                    hit = i;
+                    if (anyHit) return hit;
+                }
+            }
+        } else {
+            const float t0 = boxEntry(nodes[2 * first], nodes[2 * first + 1], o, inv, *tMax);
+            const float t1 = boxEntry(nodes[2 * first + 2], nodes[2 * first + 3], o, inv, *tMax);
+            if (t0 < kInf || t1 < kInf) {
+                if (t0 < kInf && t1 < kInf) stack[sp++] = t0 <= t1 ? first + 1 : first;
+                node = t0 <= t1 ? first : first + 1;
+                continue;
+            }
+        }
+        if (sp == 0) break;
+        node = stack[--sp];
+    }
+    return hit;
+}
+
+// A hit on triangle t is reported as prim = -2 - t (see surfaceAt).
 static inline bool traceClosest(const Scene* S, float3 o, float3 d, float* tHit, int* prim) {
     float tBest = kInf;
     int best = -1;
@@ -369,9 +444,13 @@ static inline bool traceClosest(const Scene* S, float3 o, float3 d, float* tHit,
             best = i;
         }
     }
+    if (S->k->numTris > 0) {
+        const int tri = traceMesh(S, o, d, &tBest, false);
+        if (tri >= 0) best = -2 - tri;
+    }
     *tHit = tBest;
     *prim = best;
-    return best >= 0;
+    return best != -1;
 }
 
 static inline bool occluded(const Scene* S, float3 o, float3 d, float tMax) {
@@ -385,7 +464,30 @@ static inline bool occluded(const Scene* S, float3 o, float3 d, float tMax) {
         }
         if (intersectPrim(P, o, d, tMax) < tMax) return true;
     }
-    return false;
+    return S->k->numTris > 0 && traceMesh(S, o, d, &tMax, true) >= 0;
+}
+
+// Material, geometric normal *n and shading normal *ns at p on the surface traceClosest found.
+static inline int surfaceAt(const Scene* S, int prim, float3 p, float3* n, float3* ns) {
+    if (prim >= 0) {
+        __local const Primitive* P = S->prims + prim;
+        *n = *ns = surfaceNormal(P, p);
+        return P->material;
+    }
+    const int tri = -2 - prim;
+    const float4 a = S->tris[3 * tri], b = S->tris[3 * tri + 1], c = S->tris[3 * tri + 2];
+    const float3 e1 = b.xyz, e2 = c.xyz;
+    const float3 g = cross(e1, e2);
+    const float g2 = dot(g, g);
+    *n = g * rsqrt(g2);
+    const float3 s = p - a.xyz;
+    const float u = dot(cross(s, e2), g) / g2, v = dot(cross(e1, s), g) / g2;
+    const float3 m = S->normals[3 * tri].xyz * (1.0f - u - v) + S->normals[3 * tri + 1].xyz * u +
+                     S->normals[3 * tri + 2].xyz * v;
+    const float m2 = dot(m, m);
+    *ns = m2 > 0.0f ? m * rsqrt(m2) : *n;
+    if (dot(*ns, *n) <= 0.0f) *ns = *n;
+    return as_int(a.w);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -414,9 +516,10 @@ static inline float iorAt(__local const Medium* m, float lambda) {
 }
 
 // Smooth dielectric interface. radiance = true for camera paths (CUDA: the template argument).
+// nf: geometric normal on the side the ray came from; sf: shading normal on that side.
 static inline void scatterDielectric(const Scene* S, __local const Material* M, bool front, float3 p,
-                                     float3 nf, float3* o, float3* d, float3* beta, float* lambda,
-                                     Rng* rng, bool radiance) {
+                                     float3 nf, float3 sf, float3* o, float3* d, float3* beta,
+                                     float* lambda, Rng* rng, bool radiance) {
     __local const Medium* mi = S->media + (front ? M->mediumFront : M->mediumBack);
     __local const Medium* mt = S->media + (front ? M->mediumBack : M->mediumFront);
     if (*lambda == 0.0f && (mi->cauchyB > 0.0f || mt->cauchyB > 0.0f)) {
@@ -425,7 +528,8 @@ static inline void scatterDielectric(const Scene* S, __local const Material* M, 
     }
     const float etaI = iorAt(mi, *lambda), etaT = iorAt(mt, *lambda);
     const float eta = etaI / etaT;
-    const float cosI = -dot(*d, nf);
+    const float3 s = dot(*d, sf) < 0.0f ? sf : nf;  // a shading normal facing away from d is no use
+    const float cosI = -dot(*d, s);
     const float sin2T = eta * eta * fmax(0.0f, 1.0f - cosI * cosI);
     float F = 1.0f, cosT = 0.0f;  // total internal reflection unless proven otherwise
     if (sin2T < 1.0f) {
@@ -435,10 +539,10 @@ static inline void scatterDielectric(const Scene* S, __local const Material* M, 
         F = 0.5f * (rs * rs + rp * rp);
     }
     if (rngNext(rng) < F) {
-        *d = unitv(*d + nf * (2.0f * cosI));
+        *d = unitv(*d + s * (2.0f * cosI));
         *o = p + nf * kRayEps;
     } else {
-        *d = unitv(*d * eta + nf * (eta * cosI - cosT));
+        *d = unitv(*d * eta + s * (eta * cosI - cosT));
         *o = p - nf * kRayEps;
         if (radiance) *beta *= eta * eta;
     }
@@ -454,10 +558,10 @@ static inline float ggxG1(float a, float c) {
     return 2.0f / (1.0f + sqrt(1.0f + a * a * (1.0f - c * c) / (c * c)));
 }
 
-static inline bool reflectMetal(__local const Material* M, float3 p, float3 nf, float3* o, float3* d,
-                                float3* beta, float* pdf, Rng* rng) {
+static inline bool reflectMetal(__local const Material* M, float3 p, float3 nf, float3 sf, float3* o,
+                                float3* d, float3* beta, float* pdf, Rng* rng) {
     const float3 wi = -*d;
-    float3 m = nf;
+    float3 m = sf;
     const float a = M->roughness;
     if (a > 0.0f) {
         const float u1 = rngNext(rng);
@@ -467,17 +571,17 @@ static inline bool reflectMetal(__local const Material* M, float3 p, float3 nf, 
         const float sinT = sqrt(fmax(0.0f, 1.0f - cosT * cosT));
         const float phi = 2.0f * kPi * u2;
         float3 t, b;
-        makeBasis(nf, &t, &b);
-        m = t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + nf * cosT;
+        makeBasis(sf, &t, &b);
+        m = t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + sf * cosT;
     }
     const float im = dot(wi, m);
     const float3 wo = m * (2.0f * im) - wi;
-    const float in = dot(wi, nf), on = dot(wo, nf);
-    if (im <= 0.0f || in <= 0.0f || on <= 0.0f) return false;
+    const float in = dot(wi, sf), on = dot(wo, sf);
+    if (im <= 0.0f || in <= 0.0f || on <= 0.0f || dot(wo, nf) <= 0.0f) return false;
     float w = 1.0f;
     *pdf = 0.0f;
     if (a > 0.0f) {
-        const float mn = dot(m, nf);
+        const float mn = dot(m, sf);
         w = ggxG1(a, in) * ggxG1(a, on) * im / (in * mn);
         *pdf = ggxD(a, mn) * mn / (4.0f * im);
     }
@@ -528,7 +632,7 @@ static inline bool shadowed(const Scene* S, float3 p, float3 nf, float3 lp, floa
     return occluded(S, o, s * (1.0f / l), l);
 }
 
-static float3 directLight(const Scene* S, float3 p, float3 nf, float uSel, float u1, float u2) {
+static float3 directLight(const Scene* S, float3 p, float3 nf, float3 sf, float uSel, float u1, float u2) {
     __local const Light* L = S->lights + selectLight(S, uSel);
     float3 lp, ln;
     sampleLightSurface(S->prims + L->prim, u1, u2, &lp, &ln);
@@ -537,9 +641,9 @@ static float3 directLight(const Scene* S, float3 p, float3 nf, float uSel, float
     if (dist2 < 1e-10f) return (float3)(0.0f);
     const float dist = sqrt(dist2);
     wi = wi * (1.0f / dist);
-    const float cosS = dot(wi, nf);
+    const float cosS = dot(wi, sf);
     const float cosL = -dot(wi, ln);
-    if (cosS <= 0.0f || cosL <= L->cosMax) return (float3)(0.0f);
+    if (cosS <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L->cosMax) return (float3)(0.0f);
     if (shadowed(S, p, nf, lp, ln)) return (float3)(0.0f);
     const float falloff = spotFalloff(cosL, L->cosMax, L->cosInner);
     return V3(L->Le) * (falloff * cosS * cosL * L->area / (dist2 * L->pmf));
@@ -553,8 +657,8 @@ static inline float lightPdf(const Scene* S, int prim, float dist, float cosL) {
     return 0.0f;
 }
 
-static float3 glossyDirect(const Scene* S, __local const Material* M, float3 p, float3 nf, float3 wo,
-                           Rng* rng) {
+static float3 glossyDirect(const Scene* S, __local const Material* M, float3 p, float3 nf, float3 sf,
+                           float3 wo, Rng* rng) {
     __local const Light* L = S->lights + selectLight(S, rngNext(rng));
     const float u1 = rngNext(rng);
     const float u2 = rngNext(rng);
@@ -565,10 +669,10 @@ static float3 glossyDirect(const Scene* S, __local const Material* M, float3 p, 
     if (dist2 < 1e-10f) return (float3)(0.0f);
     const float dist = sqrt(dist2);
     wi = wi * (1.0f / dist);
-    const float cosI = dot(wi, nf), cosO = dot(wo, nf), cosL = -dot(wi, ln);
-    if (cosI <= 0.0f || cosO <= 0.0f || cosL <= L->cosMax) return (float3)(0.0f);
+    const float cosI = dot(wi, sf), cosO = dot(wo, sf), cosL = -dot(wi, ln);
+    if (cosI <= 0.0f || cosO <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L->cosMax) return (float3)(0.0f);
     const float3 h = unitv(wi + wo);
-    const float hn = dot(h, nf);
+    const float hn = dot(h, sf);
     if (hn <= 0.0f) return (float3)(0.0f);
     const float a = M->roughness;
     const float D = ggxD(a, hn);
@@ -715,9 +819,10 @@ static inline float pixelSample(__constant Constants* k, int pass, uint pixSeed,
 // 1) Camera pass.
 __kernel __attribute__((reqd_work_group_size(16, 8, 1)))
 void kCamera(__global const float4* tables, __local float4* sceneLocal, __constant Constants* k,
-             __global float4* ldSum, __global float* radius, __global float4* vpPos,
-             __global float4* vpNrm, __global float4* vpW, int pass) {
-    const Scene scene = loadScene(tables, sceneLocal, k);
+             __global const float4* bvhNodes, __global const float4* tris,
+             __global const float4* triNormals, __global float4* ldSum, __global float* radius,
+             __global float4* vpPos, __global float4* vpNrm, __global float4* vpW, int pass) {
+    const Scene scene = loadScene(tables, sceneLocal, k, bvhNodes, tris, triNormals);
     const Scene* S = &scene;
     const int x = (int)get_global_id(0);
     const int y = (int)get_global_id(1);
@@ -741,12 +846,12 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
         float t;
         int prim;
         if (!traceClosest(S, o, d, &t, &prim)) break;
-        __local const Primitive* P = S->prims + prim;
-        __local const Material* M = S->mats + P->material;
         const float3 p = o + d * t;
-        const float3 n = surfaceNormal(P, p);
+        float3 n, ns;
+        __local const Material* M = S->mats + surfaceAt(S, prim, p, &n, &ns);
         const bool front = dot(d, n) < 0.0f;
         const float3 nf = front ? n : -n;
+        const float3 sf = front ? ns : -ns;
         pathLen += t;
         absorb(S, M, front, t, &beta);
 
@@ -765,7 +870,7 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
         if (M->type == MAT_DIFFUSE) {
             const float3 f = albedoAt(M, p) * kInvPi;
             const float uSel = rngNext(&rng);
-            L += beta * f * directLight(S, p, nf, uSel, pixelSample(k, pass, pixSeed, 4),
+            L += beta * f * directLight(S, p, nf, sf, uSel, pixelSample(k, pass, pixSeed, 4),
                                         pixelSample(k, pass, pixSeed, 5));
             float r = radius[pix];
             if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
@@ -778,11 +883,11 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
             break;
         }
         if (M->type == MAT_MIRROR) {
-            if (M->roughness > 0.0f) L += beta * glossyDirect(S, M, p, nf, -d, &rng);
-            if (!reflectMetal(M, p, nf, &o, &d, &beta, &misPdf, &rng)) break;
+            if (M->roughness > 0.0f) L += beta * glossyDirect(S, M, p, nf, sf, -d, &rng);
+            if (!reflectMetal(M, p, nf, sf, &o, &d, &beta, &misPdf, &rng)) break;
         } else {
             misPdf = 0.0f;
-            scatterDielectric(S, M, front, p, nf, &o, &d, &beta, &lambda, &rng, true);
+            scatterDielectric(S, M, front, p, nf, sf, &o, &d, &beta, &lambda, &rng, true);
         }
     }
 
@@ -957,12 +1062,12 @@ static inline bool photonBounce(const Scene* S, const Grid* G, int depth, float3
     float t;
     int prim;
     if (!traceClosest(S, *o, *d, &t, &prim)) return false;
-    __local const Primitive* P = S->prims + prim;
-    __local const Material* M = S->mats + P->material;
     const float3 p = *o + *d * t;
-    const float3 n = surfaceNormal(P, p);
+    float3 n, ns;
+    __local const Material* M = S->mats + surfaceAt(S, prim, p, &n, &ns);
     const bool front = dot(*d, n) < 0.0f;
     const float3 nf = front ? n : -n;
+    const float3 sf = front ? ns : -ns;
     absorb(S, M, front, t, beta);
 
     if (M->type == MAT_EMISSIVE) return false;
@@ -983,9 +1088,9 @@ static inline bool photonBounce(const Scene* S, const Grid* G, int depth, float3
     }
     if (M->type == MAT_MIRROR) {
         float pdf;
-        return reflectMetal(M, p, nf, o, d, beta, &pdf, rng);
+        return reflectMetal(M, p, nf, sf, o, d, beta, &pdf, rng);
     }
-    scatterDielectric(S, M, front, p, nf, o, d, beta, lambda, rng, false);
+    scatterDielectric(S, M, front, p, nf, sf, o, d, beta, lambda, rng, false);
     return true;
 }
 
@@ -993,13 +1098,14 @@ static inline bool photonBounce(const Scene* S, const Grid* G, int depth, float3
 // taking the next one as soon as its photon ends.
 __kernel __attribute__((reqd_work_group_size(128, 1, 1)))
 void kPhotons(__global const float4* tables, __local float4* sceneLocal, __constant Constants* k,
-              __global const float* maxRadius, __global const int* bucketStart,
-              __global const float4* entryPos, __global const int* entryVp,
-              __global const float4* vpNrm, __global float4* phi, uint hashMask,
-              volatile __global int* photonNext, int pass, int numPhotons) {
+              __global const float4* bvhNodes, __global const float4* tris,
+              __global const float4* triNormals, __global const float* maxRadius,
+              __global const int* bucketStart, __global const float4* entryPos,
+              __global const int* entryVp, __global const float4* vpNrm, __global float4* phi,
+              uint hashMask, volatile __global int* photonNext, int pass, int numPhotons) {
     const float maxR = *maxRadius;
     if (!(maxR > 0.0f)) return;  // same for every work-item
-    const Scene scene = loadScene(tables, sceneLocal, k);
+    const Scene scene = loadScene(tables, sceneLocal, k, bvhNodes, tris, triNormals);
     Grid grid;
     grid.bucketStart = bucketStart;
     grid.entryPos = entryPos;

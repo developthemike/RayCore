@@ -35,6 +35,8 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
   (cylinders, cones, spheroids, paraboloids, hyperboloids), with bounding-sphere groups.
 - **Materials**: diffuse, glass/water, and metal from perfect mirror to glossy (GGX).
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
+- **FBX import**: triangle meshes from binary FBX files, with their materials mapped to glass,
+  metal or diffuse, rendered in a studio with a low sun. Meshes use a BVH on the GPU.
 - **Live preview window** (Windows, and Linux with X11): watch the image converge, orbit the
   camera, adjust exposure.
 - **Two GPU backends**: CUDA for NVIDIA GPUs, and OpenCL for GPUs of any vendor.
@@ -97,6 +99,7 @@ build\raycore.exe --scene table                         # glass of water + cryst
 build\raycore.exe --scene bulb                          # red Christmas light on a white table
 build\raycore.exe --scene table --time 30 --no-window   # 30 seconds, no window
 build\raycore.exe --width 1920 --height 1080 --passes 5000 --out big.png
+build\raycore.exe --model window.fbx --model-up z       # an FBX model, lit in a studio
 build\raycore.exe --list-devices                        # the GPUs the renderer can use
 build\raycore.exe --backend opencl --device 1           # OpenCL, on the second device listed
 ```
@@ -107,6 +110,10 @@ such as over SSH without X forwarding, it says why and renders to the PNG.
 | Option | Meaning | Default |
 |---|---|---|
 | `--scene NAME` | `cornell`, `table` or `bulb` | `cornell` |
+| `--model FILE` | render a binary FBX model instead ([below](#importing-fbx-models)) | - |
+| `--model-up AXIS` | the model's up axis, if the file has it wrong: `x`, `y`, `z`, `-x`, `-y`, `-z` | from the file |
+| `--model-turn DEG` | turn the model about the vertical axis | 0 |
+| `--light AZ,EL` | direction of the main light, in degrees ([below](#moving-the-light)) | the scene's |
 | `--width N`, `--height N` | image size | per scene |
 | `--passes N` | progressive passes | 2000 |
 | `--time SEC` | render for a fixed time instead of a pass count | - |
@@ -114,7 +121,7 @@ such as over SSH without X forwarding, it says why and renders to the PNG.
 | `--radius PX` | initial photon gather radius in pixels | 2 |
 | `--exposure E` | exposure multiplier | 1 |
 | `--seed N` | random seed | 1 |
-| `--out FILE` | output PNG | `<scene>.png` |
+| `--out FILE` | output PNG | `<scene>.png`, or the model's file name |
 | `--save-every N` | also save every N passes | off |
 | `--no-window` | no preview window | window on |
 | `--backend NAME` | `cuda` or `opencl` | CUDA if there is a CUDA GPU, else OpenCL |
@@ -126,14 +133,41 @@ such as over SSH without X forwarding, it says why and renders to the PNG.
 | Input | Action |
 |---|---|
 | Left-drag | Orbit the camera |
+| Right-drag, or Shift + left-drag | Move the light |
 | Wheel | Zoom |
 | `+` / `-` | Change exposure |
 | `S` | Save the image |
 | `R` | Reset the view |
+| `L` | Reset the light |
 | `Esc` | Quit |
 
 The image is saved automatically when the pass count or time limit is reached. Moving the
-camera restarts the render.
+camera or the light restarts the render.
+
+### Moving the light
+
+Each scene has a main light that can be moved: the sun in the table scene and in model
+scenes, the ceiling lamp in the Cornell box, and the key light and softbox together in the
+bulb scene. Its direction is given as seen from the middle of the scene:
+
+- **Azimuth**: 0 is from the front (the camera's side), 90 from the right, 180 from behind,
+  and -90 from the left.
+- **Elevation**: degrees above the horizon, where 90 is straight overhead.
+
+In the preview window, right-drag sideways to swing the light around the scene, and up or down
+to raise or lower it. The window title shows the direction. When the render finishes, the
+program prints the matching option, such as `--light 117,35`, so the same lighting can be
+rendered again without the window:
+
+```powershell
+build\raycore.exe --scene table --light 100,30            # the sun from the right
+build\raycore.exe --model window.fbx --model-up z --light 160,30
+```
+
+The lights keep their brightness on the scene wherever they go. A light that would pass
+through a wall or the ceiling moves closer instead and gets smaller in proportion, and a
+spotlight's cone widens to cover the same area. The Cornell box's lamp slides across the
+ceiling and stops at its edges.
 
 **Speed:** on an RTX 5090 with the default 2M photons per pass, one pass takes about 1.0 ms
 for the Cornell box (1024x1024) and 0.9 ms for the table (1280x720). The bulb has about 60
@@ -146,6 +180,52 @@ With OpenCL on an Intel Arc A550M laptop GPU, a pass takes about 10.8 ms for the
 10.6 ms for the table and 18.5 ms for the bulb, so the default 2000 passes take 21 to 37
 seconds. The integrated Iris Xe takes about 32 ms per pass for the Cornell box. With the preview
 window open, the Arc's passes take less than 1% longer.
+
+### Importing FBX models
+
+`--model FILE` loads a binary FBX file and renders it in place of a built-in scene. Version
+7.0 or newer is supported, which Blender, Maya, 3ds Max and Fusion export by default; ASCII
+FBX is not. The importer:
+
+- reads every mesh with its node transforms;
+- converts the file's units to metres;
+- triangulates polygons;
+- keeps the file's normals, so smooth and hard edges look as modelled.
+
+Each material becomes one of the renderer's materials, chosen by its name and values:
+
+| Material | Becomes |
+|---|---|
+| name contains glass, crystal, water, ice, liquid or transparent, or opacity below 1 | glass, tinted by its diffuse colour; water if the name contains water, liquid or ice |
+| name contains mirror | a perfect mirror |
+| name contains a metal (steel, chrome, gold, aluminium, ...) | glossy metal; satin, brushed or matte make it rougher, polished or chrome smoother |
+| anything else | diffuse, in its diffuse colour |
+
+A glass material's colour is the colour of light that has crossed the glass once. The tint
+comes from absorption inside the glass, scaled by the material's average thickness as
+measured from its meshes. Glass meshes should therefore be closed and have thickness, as real
+glass does. Textures are not read.
+
+The model stands on the floor of a grey studio, centred. It is rescaled only if it is smaller
+than 5 cm or larger than 100 m. A small, bright "sun" shines on it from behind, on the left and
+45 degrees up, so light through coloured glass falls on the floor in front of it. A dim panel
+on the ceiling fills in the shadows. `--light` or a right-drag in the preview window moves the
+sun. The camera looks at the model from the front, slightly right and above, and the preview
+window can orbit and zoom from there.
+
+Some programs write a Y-up file whose model is actually Z-up, so the model lies on its back.
+`--model-up z` stands it up, and `--model-turn 180` shows the other side.
+
+The program lists the materials it found and what each became:
+
+```
+Model: 125478 triangles, 17 materials, 3.70 x 5.80 x 0.66 m (w x h x d)
+  Cathedral Glass - Deep Blue          glass, 7.1 mm thick on average
+  Lead Came                            diffuse
+  Cathedral Stone                      diffuse
+```
+
+A model can have up to 56 materials, at most 31 of them glass, and up to 16 million triangles.
 
 ## How it works
 
@@ -206,6 +286,13 @@ Other details:
   as they do at every material and light lookup. A group of surfaces, such as the bulb's 46
   parts, can sit behind a bounding sphere, and a warp skips the whole group when none of its
   32 rays come near it.
+- **Meshes**: imported triangles are kept in global memory behind a bounding volume
+  hierarchy. It is built on the CPU with a binned surface-area heuristic (16 bins, up to 8
+  triangles per leaf), and rays walk it with a small stack, nearer child first. Lighting uses
+  the interpolated vertex normals. Ray offsets and the inside/outside test use the true
+  triangle normal, so smooth shading never lets a ray leak through a surface. A stained-glass
+  window of 125,000 triangles renders at about 2 ms per pass on an RTX 5090 (2.6 ms with
+  OpenCL).
 - **Keeping the GPU busy**: the program queues up to four passes ahead and reads nothing back
   between passes, so the GPU never waits for the CPU. While it waits for the GPU, the CPU
   thread sleeps instead of spinning. The preview is scaled to the window on the GPU and
@@ -245,12 +332,15 @@ same seed. Their renders match the CUDA renders in `renders/` to within the rend
 |---|---|
 | `src/renderer.h` | The renderer interface, and `createRenderer`, which picks a backend |
 | `src/backends.cpp` / `backends.h` | Backend and device choice, `--list-devices` |
-| `src/gpu_data.cpp` / `gpu_data.h` | The scene tables and constants both backends upload |
+| `src/gpu_data.cpp` / `gpu_data.h` | The scene tables and constants both backends upload, and the mesh BVH builder |
 | `src/renderer.cu` | CUDA kernels (intersection, materials, SPPM passes) and the CUDA host driver |
 | `src/renderer_opencl.cl` | OpenCL kernels, the same steps as the CUDA kernels |
 | `src/renderer_opencl.cpp` | OpenCL host driver: device setup, kernel build, passes, preview |
 | `cmake/embed_text.cmake` | Embeds the OpenCL kernel source in the executable |
 | `src/scene.h`, `src/scenes.cpp` | Scene description, building helpers, the built-in scenes |
+| `src/light_rig.cpp` | Moving a scene's main light (`--light`, right-drag) |
+| `src/fbx.cpp` / `fbx.h` | Binary FBX reader, with its own zlib inflate: meshes, transforms, materials |
+| `src/model.cpp` / `model.h` | `--model`: maps the FBX materials, builds the studio, lights and camera |
 | `src/vecmath.h` | Vector math, sampling, RNG, colour matching functions (host + device) |
 | `src/main.cpp` | Command line, render loop, orbit camera |
 | `src/preview.cpp` / `preview.h` | Live preview window: the interface and the Win32 version |
@@ -287,6 +377,12 @@ int g = s.beginGroup();                                           // rays that m
 s.endGroup(g);
 
 s.addGlassOfWater(base, rBottom, rTop, height, wall, bottom, fill, glassAir, glassWater, waterAir);
+
+s.lightRig.mode = LightRig::Orbit;                                // let --light and right-drag move
+s.lightRig.prims = {(int)s.prims.size()};                         // the light added next,
+s.lightRig.pivot = aim;                                           // turning it about 'aim',
+s.lightRig.lo = roomLo; s.lightRig.hi = roomHi;                   // inside this box
+s.addQuad(corner, edgeU, edgeV, lamp);
 ```
 
 `addSpheroid` with k > 0 bulges (ellipsoid sections, like the bulb's glass and screw thread

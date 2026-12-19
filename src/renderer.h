@@ -38,6 +38,10 @@ public:
     virtual std::string deviceName() const = 0;  // the GPU and the backend, for the log
 
     virtual void setCamera(const CameraDesc& camera) = 0;  // restarts accumulation
+    // Replaces the scene's primitives, materials and lights with those of 'scene', which must be
+    // the scene the renderer was made with, changed only in where its lights are (placeLights in
+    // scene.h). The meshes stay as they were. Restarts accumulation.
+    virtual void updateLights(const Scene& scene) = 0;
     virtual void reset() = 0;
     // Queues one pass on the GPU and returns without waiting for it, unless several passes are
     // already queued (then it waits for the oldest to finish).
