@@ -66,9 +66,9 @@ void printUsage() {
         "  --list-devices    list the GPUs the renderer can use, then exit\n"
         "  --help            show this message\n"
         "\n"
-        "Preview window: drag = orbit, wheel = zoom, right-drag or Shift+drag = move the light,\n"
-        "+/- = exposure, S = save, R = reset view, L = reset light, Esc = quit. The image is\n"
-        "saved automatically when the render completes.\n"
+        "Preview window: drag = orbit, middle-drag = pan, wheel = zoom, right-drag or Shift+drag =\n"
+        "move the light, +/- = exposure, S = save, R = reset view, L = reset light, Esc = quit.\n"
+        "The image is saved automatically when the render completes.\n"
         "Backends in this build: %s.\n",
         sceneList(), backendsInBuild());
 }
@@ -159,7 +159,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
     return true;
 }
 
-// Orbit camera around the scene camera's target, for the preview window.
+// Orbit camera for the preview window. It circles a target: the scene camera's, until a pan
+// moves it.
 struct Orbit {
     CameraDesc base;
     float yaw, pitch, dist;
@@ -173,6 +174,17 @@ struct Orbit {
     void rotate(float dx, float dy) {
         yaw -= 0.005f * dx;
         pitch = std::clamp(pitch + 0.005f * dy, -1.5f, 1.5f);
+    }
+    // Slides the camera and its target together, parallel to the image, so that whatever is at
+    // the target's distance follows the mouse. dx and dy are fractions of the image's width and
+    // height, and aspect is its width / height.
+    void pan(float dx, float dy, float aspect) {
+        const CameraDesc c = camera();
+        const vec3 fwd = normalize(c.target - c.eye);
+        const vec3 right = normalize(cross(fwd, c.up));
+        const vec3 up = cross(right, fwd);
+        const float viewHeight = 2.0f * dist * std::tan(0.5f * c.vfovDeg * kPi / 180.0f);  // at the target
+        base.target += up * (dy * viewHeight) - right * (dx * viewHeight * aspect);
     }
     void zoom(float notches) { dist = std::clamp(dist * std::exp(-0.1f * notches), 0.2f, 50.0f); }
     CameraDesc camera() const {
@@ -231,8 +243,8 @@ int run(const Options& opt) {
     PreviewWindow window;
     const bool interactive = opt.window && window.create(rs.width, rs.height, "RayCore");
     if (interactive)
-        std::printf("Preview: drag = orbit, wheel = zoom, right-drag or Shift+drag = move the light, "
-                    "+/- = exposure, S = save, R = reset view, L = reset light, Esc = quit\n");
+        std::printf("Preview: drag = orbit, middle-drag = pan, wheel = zoom, right-drag or Shift+drag = move "
+                    "the light, +/- = exposure, S = save, R = reset view, L = reset light, Esc = quit\n");
 
     using Clock = std::chrono::steady_clock;
     const auto programStart = Clock::now();
@@ -250,6 +262,14 @@ int run(const Options& opt) {
             if (in.quit) break;
             bool moved = false;
             if (in.dragX != 0.0f || in.dragY != 0.0f) { orbit.rotate(in.dragX, in.dragY); moved = true; }
+            if (in.panX != 0.0f || in.panY != 0.0f) {
+                int cw = 0, ch = 0;
+                window.clientSize(cw, ch);  // the image is stretched to fill it
+                if (cw > 0 && ch > 0) {     // not minimized
+                    orbit.pan(in.panX / (float)cw, in.panY / (float)ch, (float)rs.width / (float)rs.height);
+                    moved = true;
+                }
+            }
             if (in.wheel != 0.0f) { orbit.zoom(in.wheel); moved = true; }
             if (in.resetView) { orbit = Orbit(scene.camera); moved = true; }
             if (moved) {
@@ -326,8 +346,8 @@ int run(const Options& opt) {
                     std::snprintf(status + std::strlen(status), sizeof(status) - std::strlen(status),
                                   " - light %.0f,%.0f", lightAz, lightEl);
                 std::snprintf(title, sizeof(title),
-                              "RayCore - %s - %s - drag: orbit, right-drag: light, wheel: zoom, +/-: exposure, "
-                              "S: save, R/L: reset view/light",
+                              "RayCore - %s - %s - drag: orbit, middle-drag: pan, right-drag: light, wheel: zoom, "
+                              "+/-: exposure, S: save, R/L: reset view/light",
                               scene.name.c_str(), status);
                 window.setTitle(title);
             }

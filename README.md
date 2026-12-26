@@ -37,8 +37,8 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
 - **FBX import**: triangle meshes from binary FBX files, with their materials mapped to glass,
   metal or diffuse, rendered in a studio with a low sun. Meshes use a BVH on the GPU.
-- **Live preview window** (Windows, and Linux with X11): watch the image converge, orbit the
-  camera, adjust exposure.
+- **Live preview window** (Windows, and Linux with X11): watch the image converge, orbit and
+  pan the camera, adjust exposure.
 - **Two GPU backends**: CUDA for NVIDIA GPUs, and OpenCL for GPUs of any vendor.
 - **No dependencies** beyond the CUDA toolkit or OpenCL, and Xlib for the window on Linux. The
   PNG writer and preview window are built in.
@@ -133,6 +133,7 @@ such as over SSH without X forwarding, it says why and renders to the PNG.
 | Input | Action |
 |---|---|
 | Left-drag | Orbit the camera |
+| Middle-drag | Pan: move the camera sideways, up and down |
 | Right-drag, or Shift + left-drag | Move the light |
 | Wheel | Zoom |
 | `+` / `-` | Change exposure |
@@ -211,7 +212,7 @@ than 5 cm or larger than 100 m. A small, bright "sun" shines on it from behind, 
 45 degrees up, so light through coloured glass falls on the floor in front of it. A dim panel
 on the ceiling fills in the shadows. `--light` or a right-drag in the preview window moves the
 sun. The camera looks at the model from the front, slightly right and above, and the preview
-window can orbit and zoom from there.
+window can orbit, pan and zoom from there.
 
 Some programs write a Y-up file whose model is actually Z-up, so the model lies on its back.
 `--model-up z` stands it up, and `--model-turn 180` shows the other side.

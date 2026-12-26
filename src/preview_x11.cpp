@@ -40,7 +40,8 @@ struct PreviewWindow::Impl {
     GC gc = nullptr;
     Atom wmProtocols = 0, wmDelete = 0, netWmName = 0, utf8String = 0;
     bool open = false;
-    int dragging = 0;  // 0: no drag, 1: the camera, 2: the light
+    int dragging = 0;  // 0: no drag, 1: orbit the camera, 2: move the light, 3: pan the camera
+    unsigned dragButton = 0;  // the button that started the drag
     int lastX = 0, lastY = 0;
     int width = 0, height = 0;  // client area
     Input input;
@@ -94,8 +95,10 @@ struct PreviewWindow::Impl {
                 }
                 break;
             case ButtonPress:
-                if ((e.xbutton.button == Button1 || e.xbutton.button == Button3) && !dragging) {
-                    dragging = e.xbutton.button == Button3 || (e.xbutton.state & ShiftMask) ? 2 : 1;
+                if (e.xbutton.button <= Button3 && !dragging) {  // left, middle or right
+                    const bool light = e.xbutton.button == Button3 || (e.xbutton.state & ShiftMask);
+                    dragging = e.xbutton.button == Button2 ? 3 : light ? 2 : 1;
+                    dragButton = e.xbutton.button;
                     lastX = e.xbutton.x;
                     lastY = e.xbutton.y;
                 } else if (e.xbutton.button == Button4) {  // wheel away from the user
@@ -105,12 +108,13 @@ struct PreviewWindow::Impl {
                 }
                 break;
             case ButtonRelease:
-                if (e.xbutton.button == Button1 || e.xbutton.button == Button3) dragging = 0;
+                if (e.xbutton.button == dragButton) dragging = 0;  // another button does not end the drag
                 break;
             case MotionNotify:
                 if (dragging) {
-                    (dragging == 2 ? input.lightDragX : input.dragX) += (float)(e.xmotion.x - lastX);
-                    (dragging == 2 ? input.lightDragY : input.dragY) += (float)(e.xmotion.y - lastY);
+                    const int d = dragging;
+                    (d == 3 ? input.panX : d == 2 ? input.lightDragX : input.dragX) += (float)(e.xmotion.x - lastX);
+                    (d == 3 ? input.panY : d == 2 ? input.lightDragY : input.dragY) += (float)(e.xmotion.y - lastY);
                     lastX = e.xmotion.x;
                     lastY = e.xmotion.y;
                 }
@@ -207,7 +211,7 @@ bool PreviewWindow::create(int width, int height, const char* title) {
     attrs.background_pixel = 0;  // black until the first frame
     attrs.border_pixel = 0;
     attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
-                       ButtonReleaseMask | Button1MotionMask | Button3MotionMask;
+                       ButtonReleaseMask | Button1MotionMask | Button2MotionMask | Button3MotionMask;
     I.win = XCreateWindow(I.dpy, root, 0, 0, (unsigned)I.width, (unsigned)I.height, 0, I.depth, InputOutput,
                           I.visual, CWColormap | CWBackPixel | CWBorderPixel | CWEventMask, &attrs);
     I.gc = XCreateGC(I.dpy, I.win, 0, nullptr);

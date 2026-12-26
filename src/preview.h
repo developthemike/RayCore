@@ -11,6 +11,7 @@ class PreviewWindow {
 public:
     struct Input {
         float dragX = 0.0f, dragY = 0.0f;  // left-button drag since the last call, in pixels
+        float panX = 0.0f, panY = 0.0f;    // middle-button drag
         float lightDragX = 0.0f, lightDragY = 0.0f;  // right-button or Shift + left-button drag
         float wheel = 0.0f;                // mouse wheel notches since the last call
         int exposureSteps = 0;             // net presses of + / -

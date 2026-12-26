@@ -16,7 +16,8 @@
 struct PreviewWindow::Impl {
     HWND hwnd = nullptr;
     bool open = false;
-    int dragging = 0;  // 0: no drag, 1: the camera, 2: the light
+    int dragging = 0;  // 0: no drag, 1: orbit the camera, 2: move the light, 3: pan the camera
+    WPARAM dragButton = 0;  // the button that started the drag: MK_LBUTTON, MK_MBUTTON or MK_RBUTTON
     int lastX = 0, lastY = 0;
     Input input;
     std::vector<uint8_t> frame;
@@ -76,25 +77,33 @@ struct PreviewWindow::Impl {
                 return 0;
             }
             case WM_LBUTTONDOWN:
+            case WM_MBUTTONDOWN:
             case WM_RBUTTONDOWN:
-                if (self->dragging) return 0;  // the other button is already dragging
-                self->dragging = msg == WM_RBUTTONDOWN || (wp & MK_SHIFT) ? 2 : 1;
+                if (self->dragging) return 0;  // another button is already dragging
+                self->dragging = msg == WM_MBUTTONDOWN ? 3 : msg == WM_RBUTTONDOWN || (wp & MK_SHIFT) ? 2 : 1;
+                self->dragButton = msg == WM_LBUTTONDOWN   ? MK_LBUTTON
+                                   : msg == WM_MBUTTONDOWN ? MK_MBUTTON
+                                                           : MK_RBUTTON;
                 self->lastX = (short)LOWORD(lp);
                 self->lastY = (short)HIWORD(lp);
                 SetCapture(hwnd);
                 return 0;
             case WM_LBUTTONUP:
+            case WM_MBUTTONUP:
             case WM_RBUTTONUP:
-                if (self->dragging) ReleaseCapture();  // ends the drag (WM_CAPTURECHANGED)
+                // Ends the drag (WM_CAPTURECHANGED) once the button that started it is up. Another
+                // button does not, such as the wheel pressed by accident while orbiting.
+                if (self->dragging && !(wp & self->dragButton)) ReleaseCapture();
                 return 0;
             case WM_CAPTURECHANGED:
                 self->dragging = 0;
                 return 0;
             case WM_MOUSEMOVE:
                 if (self->dragging) {
-                    const int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
-                    (self->dragging == 2 ? self->input.lightDragX : self->input.dragX) += (float)(x - self->lastX);
-                    (self->dragging == 2 ? self->input.lightDragY : self->input.dragY) += (float)(y - self->lastY);
+                    const int x = (short)LOWORD(lp), y = (short)HIWORD(lp), d = self->dragging;
+                    Input& in = self->input;
+                    (d == 3 ? in.panX : d == 2 ? in.lightDragX : in.dragX) += (float)(x - self->lastX);
+                    (d == 3 ? in.panY : d == 2 ? in.lightDragY : in.dragY) += (float)(y - self->lastY);
                     self->lastX = x;
                     self->lastY = y;
                 }
