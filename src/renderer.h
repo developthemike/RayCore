@@ -3,7 +3,8 @@
 //
 // Each pass:
 //   1. camera pass  - trace one camera path per pixel through glass/mirrors to the first
-//                     diffuse surface, add direct lighting there and record a "visible point"
+//                     diffuse surface, add direct lighting there and record a "visible point";
+//                     the surface of a body that scatters light inside gets one too
 //   2. grid build   - hash the visible points into a uniform grid
 //   3. photon pass  - trace photons from the lights through the scene, splatting their
 //                     power into nearby visible points (this is what produces the caustics)
@@ -28,6 +29,7 @@ struct RenderSettings {
     float alpha = 2.0f / 3.0f;     // SPPM radius reduction parameter
     int maxCameraDepth = 32;       // specular bounces before a camera path is abandoned
     int maxPhotonDepth = 16;
+    int maxWalkSteps = 4096;       // steps inside a scattering medium before a photon is dropped
     uint32_t seed = 1;
 };
 

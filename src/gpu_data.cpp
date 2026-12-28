@@ -175,6 +175,32 @@ void packMeshes(const Scene& scene, GpuScene& g) {
     }
 }
 
+// Fresnel reflectance of a smooth interface for unpolarised light arriving at cosine cosI, from
+// index ni into nt.
+double fresnel(double cosI, double ni, double nt) {
+    const double sin2T = (ni / nt) * (ni / nt) * (1.0 - cosI * cosI);
+    if (sin2T >= 1.0) return 1.0;
+    const double cosT = std::sqrt(1.0 - sin2T);
+    const double rs = (ni * cosI - nt * cosT) / (ni * cosI + nt * cosT);
+    const double rp = (nt * cosI - ni * cosT) / (nt * cosI + ni * cosT);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+// Light that has been scattered many times inside a medium arrives at its surface from all
+// directions alike. Seen from outside at an angle a, the surface then has radiance
+//   E * T(a) * exitScale,
+// with E the power that comes out per unit area and T = 1 - fresnel the share of light that passes
+// the surface at that angle. The scale makes the radiance over all angles add up to E again.
+float exitScale(float outside, float inside) {
+    const int steps = 2048;
+    double sum = 0.0;  // T averaged over the hemisphere, weighted by the cosine
+    for (int i = 0; i < steps; ++i) {
+        const double c = (i + 0.5) / steps;
+        sum += (1.0 - fresnel(c, outside, inside)) * 2.0 * c / steps;
+    }
+    return (float)(1.0 / (kPi * sum));
+}
+
 // Generators of the d-dimensional Kronecker sequence based on the generalised golden ratio
 // phi_d, the positive root of x^(d+1) = x + 1 (Roberts 2018), in 0.64 fixed point.
 void kroneckerGenerators(int dims, unsigned long long* out) {
@@ -208,6 +234,38 @@ std::vector<unsigned char> packSceneTables(const Scene& scene, Constants& k) {
         if (M.mediumFront < 0 || M.mediumFront >= (int)scene.media.size() || M.mediumBack < 0 ||
             M.mediumBack >= (int)scene.media.size())
             throw std::runtime_error("material refers to a missing medium");
+    if (scatters(scene.media[0]))
+        throw std::runtime_error("medium 0 surrounds the camera, so it cannot scatter light");
+
+    std::vector<Material> materials = scene.materials;
+    for (Material& M : materials) {
+        if (M.type != MAT_DIELECTRIC) continue;
+        const Medium &front = scene.media[M.mediumFront], &back = scene.media[M.mediumBack];
+        if (scatters(back)) M.exitFront = exitScale(front.ior, back.ior);
+        if (scatters(front)) M.exitBack = exitScale(back.ior, front.ior);
+    }
+
+    // Which surfaces a photon inside a scattering medium can reach (see surfaceWithin in the kernels).
+    std::vector<Medium> media = scene.media;
+    for (size_t m = 0; m < media.size(); ++m) {
+        Medium& medium = media[m];
+        medium.firstPrim = medium.endPrim = medium.inMesh = 0;
+        if (!scatters(medium)) continue;
+        const auto borders = [&](int material) {
+            const Material& M = scene.materials[material];
+            return M.mediumFront == (int)m || M.mediumBack == (int)m;
+        };
+        for (size_t i = 0; i < scene.prims.size(); ++i) {
+            if (scene.prims[i].type == PRIM_BOUND || !borders(scene.prims[i].material)) continue;
+            if (medium.endPrim == 0) medium.firstPrim = (int)i;
+            medium.endPrim = (int)i + 1;
+        }
+        for (const Triangle& t : scene.triangles)
+            if (borders(t.material)) {
+                medium.inMesh = 1;
+                break;
+            }
+    }
 
     // Lights: every emissive primitive, chosen with probability proportional to emitted power.
     std::vector<Light> lights;
@@ -251,8 +309,8 @@ std::vector<unsigned char> packSceneTables(const Scene& scene, Constants& k) {
         return (int)offset;
     };
     append(scene.prims.data(), sizeof(Primitive) * scene.prims.size());
-    k.matOffset = append(scene.materials.data(), sizeof(Material) * scene.materials.size());
-    k.mediaOffset = append(scene.media.data(), sizeof(Medium) * scene.media.size());
+    k.matOffset = append(materials.data(), sizeof(Material) * materials.size());
+    k.mediaOffset = append(media.data(), sizeof(Medium) * media.size());
     k.lightOffset = append(lights.data(), sizeof(Light) * lights.size());
     tables.resize((tables.size() + 15) & ~size_t(15));
     k.sceneWords = (int)(tables.size() / 16);
@@ -268,10 +326,13 @@ GpuScene prepareGpuScene(const Scene& scene, const RenderSettings& settings) {
     Constants& k = g.constants;
     k = Constants{};
     g.tables = packSceneTables(scene, k);
+    for (const Medium& m : scene.media) g.translucent |= scatters(m);
+    for (const Material& m : scene.materials) g.translucent |= maxComp(m.transmission) > 0.0f;
     k.width = settings.width;
     k.height = settings.height;
     k.maxCameraDepth = settings.maxCameraDepth;
     k.maxPhotonDepth = settings.maxPhotonDepth;
+    k.maxWalkSteps = settings.maxWalkSteps;
     k.initialRadiusPx = settings.initialRadiusPx;
     k.seed = settings.seed;
 

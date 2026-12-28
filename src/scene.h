@@ -5,6 +5,10 @@
 // models, see model.h). Every surface has a geometric normal that defines its "front" side. A
 // dielectric surface names the medium on each side (for example "air in front, glass behind").
 // That makes nested media such as glass/water/air interfaces exact, with no medium stack.
+//
+// A medium can also scatter light. A body of such a medium behind a dielectric surface (wax,
+// marble, jade, milk, skin) shows subsurface scattering: light enters it, wanders about inside and
+// comes out somewhere else.
 
 #include "vecmath.h"
 
@@ -65,6 +69,11 @@ struct Material {
     float cosMax;     // emitters: cosine of the emission cone half-angle (0 = hemisphere)
     float cosInner;   // emitters: full intensity inside this cone, smooth falloff to cosMax
     float roughness;  // mirrors: GGX alpha (0 = perfect mirror)
+    vec3 transmission;  // diffuse: the share of the light a thin sheet passes to its other side
+    // Dielectrics: scale of the light that comes out of a scattering medium into the medium in
+    // front of the surface, and into the one behind it. packSceneTables works them out.
+    float exitFront;
+    float exitBack;
 };
 
 struct Medium {
@@ -72,7 +81,14 @@ struct Medium {
     float cauchyA;  // dispersion: n(lambda) = A + B / lambda^2, lambda in micrometres
     float cauchyB;  // 0 = no dispersion
     vec3 sigmaA;    // absorption coefficient per scene unit (Beer-Lambert)
+    vec3 sigmaS;    // scattering coefficient per scene unit (0 = clear)
+    // Scattering media: which surfaces border this one. Filled in for the kernels.
+    int firstPrim;  // a range of primitives that includes them all
+    int endPrim;
+    int inMesh;     // 1 if triangles border it too
 };
+
+inline bool scatters(const Medium& m) { return maxComp(m.sigmaS) > 0.0f; }
 
 struct Light {
     int prim;  // emitting quad, sphere or cylinder
@@ -128,13 +144,24 @@ struct Scene {
     float exposure = 1.0f;
 
     // Media: abbe = Abbe number V_d (smaller = more dispersion, 0 = none).
-    int addMedium(float ior, float abbe, vec3 sigmaA);
+    //
+    // sigmaS > 0 makes the medium scatter light. Light then travels 1 / (sigmaA + sigmaS) between
+    // collisions on average: the shorter that is compared with the body, the more solid it looks,
+    // and the smaller sigmaA is compared with sigmaS, the paler. Scattering is the same in all
+    // directions, so for a real material sigmaS is its reduced scattering coefficient, the one
+    // that measurements usually give. Keep that distance above 0.002 units: rays start 0.0002 units
+    // off the surfaces, which begins to show below that. Medium 0 and the medium around the camera
+    // cannot scatter, and opaque things inside a scattering body need withMedia.
+    int addMedium(float ior, float abbe, vec3 sigmaA, vec3 sigmaS = vec3(0.0f));
 
-    int addDiffuse(vec3 albedo);
+    // Matte surface. With a transmission it is a thin sheet, such as paper, cloth or a leaf: that
+    // share of the light goes through and leaves the other side in all directions.
+    int addDiffuse(vec3 albedo, vec3 transmission = vec3(0.0f));
     int addChecker(vec3 a, vec3 b, float size);
     // Metal: roughness 0 is a perfect mirror; small values (0.02 - 0.2) blur reflections like
     // polished or plated metal (GGX microfacet distribution).
     int addMirror(vec3 tint, float roughness = 0.0f);
+    // Smooth interface between two media: glass, water, or the surface of a scattering body.
     int addDielectric(int mediumFront, int mediumBack);
     // Lambertian emitter; with a cone angle < 90 it becomes a spotlight whose edge fades
     // smoothly over the last 'softnessDeg' degrees. Quads, spheres and cylinders can emit.

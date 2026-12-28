@@ -9,10 +9,11 @@
 // Scene building blocks
 // ---------------------------------------------------------------------------------------------
 
-int Scene::addMedium(float ior, float abbe, vec3 sigmaA) {
+int Scene::addMedium(float ior, float abbe, vec3 sigmaA, vec3 sigmaS) {
     Medium m{};
     m.ior = ior;
     m.sigmaA = sigmaA;
+    m.sigmaS = sigmaS;
     m.cauchyA = ior;
     m.cauchyB = 0.0f;
     if (abbe > 0.0f) {
@@ -29,14 +30,17 @@ int Scene::addMedium(float ior, float abbe, vec3 sigmaA) {
 static Material blankMaterial(int type) {
     Material m{};
     m.type = type;
-    m.albedo = m.albedo2 = m.emission = vec3(0.0f);
+    m.albedo = m.albedo2 = m.emission = m.transmission = vec3(0.0f);
     m.checkerSize = 1.0f;
     return m;
 }
 
-int Scene::addDiffuse(vec3 albedo) {
+int Scene::addDiffuse(vec3 albedo, vec3 transmission) {
+    if (maxComp(transmission) > 0.0f && maxComp(albedo + transmission) > 1.0f)
+        throw std::runtime_error("addDiffuse: a sheet cannot give off more light than it receives");
     Material m = blankMaterial(MAT_DIFFUSE);
     m.albedo = m.albedo2 = albedo;
+    m.transmission = transmission;
     materials.push_back(m);
     return (int)materials.size() - 1;
 }
@@ -619,11 +623,130 @@ static Scene bulbScene() {
     return s;
 }
 
-const char* sceneList() { return "cornell, table, bulb"; }
+// Things light shines through, with a low sun behind them: a candle, a glass of milk, a jade ring
+// and a ball of alabaster scatter it inside and glow, while the plaster ball next to them, about as
+// white as the alabaster, stays dark on this side. The paper screen passes light on from its far
+// side, and with it the shadow of the plant behind it. One unit is 10 cm.
+static Scene translucentScene() {
+    Scene s;
+    s.name = "translucent";
+    s.width = 1280;
+    s.height = 800;
+
+    const int air = s.addMedium(1.0f, 0.0f, vec3(0.0f));
+    // Without dispersion: the milk mixes the colours again, so here it would only add coloured noise.
+    const int glass = s.addMedium(1.52f, 0.0f, vec3(0.10f, 0.025f, 0.06f));
+    // Skimmed milk as measured by Jensen et al. 2001, "A Practical Model for Subsurface Light Transport".
+    const int milk = s.addMedium(1.35f, 0.0f, vec3(0.14f, 0.25f, 1.42f), vec3(70.0f, 122.0f, 190.0f));
+    const int wax = s.addMedium(1.45f, 0.0f, vec3(0.08f, 0.35f, 1.3f), vec3(30.0f, 32.0f, 34.0f));
+    const int alabaster = s.addMedium(1.5f, 0.0f, vec3(0.06f, 0.14f, 0.32f), vec3(36.0f, 38.0f, 40.0f));
+    const int jade = s.addMedium(1.6f, 0.0f, vec3(9.0f, 2.0f, 5.5f), vec3(45.0f, 50.0f, 47.0f));
+
+    const int table = s.addDiffuse(vec3(0.42f, 0.36f, 0.31f));
+    const int walls = s.addDiffuse(vec3(0.45f, 0.48f, 0.54f));
+    const int plaster = s.addDiffuse(vec3(0.84f, 0.80f, 0.72f));
+    const int wood = s.addDiffuse(vec3(0.10f, 0.06f, 0.04f));
+    const int paper = s.addDiffuse(vec3(0.50f, 0.47f, 0.40f), vec3(0.42f, 0.38f, 0.29f));
+    const int leaf = s.addDiffuse(vec3(0.08f, 0.14f, 0.04f), vec3(0.10f, 0.20f, 0.03f));
+    const int sun = s.addEmitter(vec3(1.0f, 0.88f, 0.72f) * 22000.0f, 22.0f, 4.0f);
+    const int fill = s.addEmitter(vec3(0.70f, 0.82f, 1.0f) * 0.7f);
+    const int waxAir = s.addDielectric(air, wax);
+    const int alabasterAir = s.addDielectric(air, alabaster);
+    const int jadeAir = s.addDielectric(air, jade);
+
+    // Room [-6,6] x [0,5] x [-6,6], normals inward.
+    const float R = 6.0f, H = 5.0f;
+    s.addQuad(vec3(-R, 0, -R), vec3(0, 0, 2 * R), vec3(2 * R, 0, 0), table);  // floor / table top
+    s.addQuad(vec3(-R, H, -R), vec3(2 * R, 0, 0), vec3(0, 0, 2 * R), walls);  // ceiling
+    s.addQuad(vec3(-R, 0, -R), vec3(2 * R, 0, 0), vec3(0, H, 0), walls);      // back
+    s.addQuad(vec3(-R, 0, R), vec3(0, H, 0), vec3(2 * R, 0, 0), walls);       // front
+    s.addQuad(vec3(-R, 0, -R), vec3(0, H, 0), vec3(0, 0, 2 * R), walls);      // left
+    s.addQuad(vec3(R, 0, -R), vec3(0, 0, 2 * R), vec3(0, H, 0), walls);       // right
+
+    // Fill light: a dim panel just below the ceiling, facing down.
+    s.addQuad(vec3(-2.0f, H - 0.01f, -2.0f), vec3(4, 0, 0), vec3(0, 0, 4), fill);
+
+    // "Sun": a tiny square spotlight 6 units away, behind the objects and a little to their right.
+    const vec3 up(0, 1, 0), aim(0.0f, 0.4f, 0.0f);
+    const float elev = 32.0f * kPi / 180.0f;
+    const vec3 back = normalize(vec3(0.36f, 0.0f, -0.93f));
+    const vec3 toLight = back * std::cos(elev) + up * std::sin(elev);
+    vec3 t, b;
+    makeBasis(-toLight, t, b);  // right-handed: cross(t, b) = -toLight
+    const float ls = 0.12f;
+    s.lightRig.mode = LightRig::Orbit;
+    s.lightRig.prims = {(int)s.prims.size()};
+    s.lightRig.pivot = aim;
+    s.lightRig.lo = vec3(-R + 0.1f, 0.1f, -R + 0.1f);
+    s.lightRig.hi = vec3(R - 0.1f, H - 0.1f, R - 0.1f);
+    s.addQuad(aim + toLight * 6.0f - t * (0.5f * ls) - b * (0.5f * ls), t * ls, b * ls, sun);
+
+    const float y0 = 0.001f;  // things stand just above the table
+    const float ballR = 0.25f;
+    s.addSphere(vec3(-0.72f, y0 + ballR, 0.72f), ballR, plaster);
+    s.addSphere(vec3(0.22f, y0 + ballR, 0.86f), ballR, alabasterAir);
+
+    // Jade ring, standing upright: two flat faces, joined by a bulging rim and a bulging hole.
+    const vec3 ring(1.34f, y0 + 0.29f, 0.66f), ringAxis = normalize(vec3(-0.35f, 0.0f, 1.0f));
+    const float rimR = 0.29f, holeR = 0.095f;  // at the middle of its thickness
+    const float faceR1 = 0.262f, faceR0 = 0.118f, half = 0.055f;
+    const int ringGroup = s.beginGroup();
+    s.addSpheroid(ring, ringAxis, up, 0.0f, rimR, (rimR * rimR - faceR1 * faceR1) / (half * half), -half, half,
+                  jadeAir, false);
+    s.addSpheroid(ring, ringAxis, up, 0.0f, holeR, (holeR * holeR - faceR0 * faceR0) / (half * half), -half, half,
+                  jadeAir, true);
+    s.addDisk(ring + ringAxis * half, ringAxis, faceR0, faceR1, jadeAir);
+    s.addDisk(ring - ringAxis * half, -ringAxis, faceR0, faceR1, jadeAir);
+    s.endGroup(ringGroup);
+
+    const int milkGroup = s.beginGroup();
+    s.addGlassOfWater(vec3(1.10f, y0, -0.10f), 0.24f, 0.29f, 0.80f, 0.02f, 0.07f, 0.58f, s.addDielectric(air, glass),
+                      s.addDielectric(milk, glass), s.addDielectric(air, milk));
+    s.endGroup(milkGroup);
+
+    const vec3 candle(0.10f, y0, -0.15f), candleTop = candle + up * 0.85f;
+    const float candleR = 0.25f;
+    const int candleGroup = s.beginGroup();
+    s.addCylinder(candle, candleTop, candleR, waxAir);
+    s.addDisk(candle, -up, 0.0f, candleR, waxAir);
+    s.addDisk(candleTop, up, 0.0f, candleR, waxAir);
+    s.addCylinder(candleTop, candleTop + up * 0.12f, 0.012f, wood);  // wick
+    s.endGroup(candleGroup);
+
+    // Paper screen in a wooden frame.
+    const vec3 screen(-1.82f, y0, -0.30f), across = normalize(vec3(1.0f, 0.0f, 0.18f)) * 1.15f;
+    const int screenGroup = s.beginGroup();
+    s.addQuad(screen + up * 0.05f, across, up * 1.15f, paper);
+    s.addCylinder(screen, screen + up * 1.25f, 0.02f, wood);
+    s.addCylinder(screen + across, screen + across + up * 1.25f, 0.02f, wood);
+    s.addCylinder(screen + up * 0.05f, screen + across + up * 0.05f, 0.015f, wood);
+    s.addCylinder(screen + up * 1.2f, screen + across + up * 1.2f, 0.015f, wood);
+    s.endGroup(screenGroup);
+
+    // The plant behind it: a stem and seven leaves, turned so that the sun casts them as ellipses.
+    const vec3 stem = screen + across * 0.5f + back * 0.35f;
+    const vec3 right = normalize(cross(back, up)), rise = cross(right, toLight);
+    const int plantGroup = s.beginGroup();
+    s.addCylinder(stem, stem + up * 1.02f, 0.012f, wood);
+    for (int i = 0; i < 7; ++i) {
+        const float leafR = 0.11f, a = (i % 2 ? 35.0f : 145.0f) * kPi / 180.0f;
+        const vec3 along = right * std::cos(a) + rise * std::sin(a);
+        s.addDisk(stem + up * (0.30f + 0.12f * i) + along * leafR, normalize(toLight + cross(toLight, along) * 1.7f),
+                  0.0f, leafR, leaf);
+    }
+    s.endGroup(plantGroup);
+
+    s.camera = {vec3(0.25f, 1.45f, 4.1f), vec3(-0.05f, 0.42f, 0.0f), vec3(0, 1, 0), 34.0f, 0.0f, 0.0f};
+    s.exposure = 1.0f;
+    return s;
+}
+
+const char* sceneList() { return "cornell, table, bulb, translucent"; }
 
 Scene buildScene(const std::string& name) {
     if (name == "cornell") return cornellScene();
     if (name == "table") return tableScene();
     if (name == "bulb") return bulbScene();
+    if (name == "translucent") return translucentScene();
     throw std::runtime_error("unknown scene '" + name + "' (available: " + sceneList() + ")");
 }

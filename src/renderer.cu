@@ -315,6 +315,22 @@ __device__ __forceinline__ bool occluded(vec3 o, vec3 d, float tMax) {
     return c_k.numTris > 0 && traceMesh<true>(o, d, tMax) >= 0;
 }
 
+// Whether a ray inside the scattering medium m reaches a surface within the distance 'reach'. Light
+// takes many short steps in there (see Walk), and only the medium's own surfaces can be in the way,
+// so a step tests just those and most steps get by without traceClosest. The threads of a warp may
+// be in different media, so each skips the bounding groups on its own.
+__device__ __forceinline__ bool surfaceWithin(const Medium& m, vec3 o, vec3 d, float reach) {
+    for (int i = m.firstPrim; i < m.endPrim; ++i) {
+        const Primitive& P = primAt(i);
+        if (P.type == PRIM_BOUND) {
+            if (!hitBound(P, o, d, reach)) i += P.skip;
+            continue;
+        }
+        if (intersectPrim(P, o, d, reach) < reach) return true;
+    }
+    return m.inMesh && traceMesh<true>(o, d, reach) >= 0;
+}
+
 // The surface traceClosest found at p: its material, its geometric normal n (which defines its
 // front side) and the normal to shade with, ns: the interpolated vertex normals on a triangle,
 // turned to n's side; n itself on analytic surfaces.
@@ -358,10 +374,30 @@ __device__ __forceinline__ vec3 albedoAt(const Material& M, vec3 p) {
     return M.albedo;
 }
 
-// Beer-Lambert absorption along a segment that ended on this surface, travelling through the
-// medium on the side it arrived from.
-__device__ __forceinline__ void absorb(const Material& M, bool front, float t, vec3& beta) {
-    const vec3 s = mediumAt(front ? M.mediumFront : M.mediumBack).sigmaA;
+// The medium on the front or back side of a surface. A segment that ends on the surface has
+// travelled through the medium on the side it arrived from.
+__device__ __forceinline__ int mediumOn(const Material& M, bool front) {
+    return front ? M.mediumFront : M.mediumBack;
+}
+
+// Kernels are compiled with and without the code for scattering media and thin sheets
+// (kTranslucent): it would slow down the scenes that have neither.
+template <bool kTranslucent>
+__device__ __forceinline__ bool scatters(const Medium& m) {
+    return kTranslucent && (m.sigmaS.x > 0.0f || m.sigmaS.y > 0.0f || m.sigmaS.z > 0.0f);
+}
+
+// The share of light a diffuse surface passes to its other side (0 unless it is a thin sheet).
+template <bool kTranslucent>
+__device__ __forceinline__ vec3 transmissionOf(const Material& M) {
+    return kTranslucent ? M.transmission : vec3(0.0f);
+}
+
+__device__ __forceinline__ vec3 extinction(const Medium& m) { return m.sigmaA + m.sigmaS; }
+
+// Beer-Lambert: the light that gets through distance t of a medium neither absorbed nor scattered.
+__device__ __forceinline__ void attenuate(const Medium& m, float t, vec3& beta) {
+    const vec3 s = extinction(m);
     if (s.x > 0.0f || s.y > 0.0f || s.z > 0.0f) beta *= expNeg(s * t);
 }
 
@@ -376,13 +412,14 @@ __device__ __forceinline__ float iorAt(const Medium& m, float lambda) {
 // Smooth dielectric interface: Fresnel-weighted choice between reflection and refraction.
 // kRadiance = true for camera paths (radiance is scaled by (n_i/n_t)^2 when refracted),
 // false for photons (flux is not). nf is the geometric normal on the side the ray came from, which
-// the new ray starts off; sf the shading normal on that side, which the directions follow.
+// the new ray starts off; sf the shading normal on that side, which the directions follow. Returns
+// the share of light that is refracted; 'medium' receives the medium the path goes on in.
 template <bool kRadiance>
-__device__ __forceinline__ void scatterDielectric(const Material& M, bool front, vec3 p, vec3 nf,
-                                                  vec3 sf, vec3& o, vec3& d, vec3& beta,
-                                                  float& lambda, Rng& rng) {
-    const Medium& mi = mediumAt(front ? M.mediumFront : M.mediumBack);
-    const Medium& mt = mediumAt(front ? M.mediumBack : M.mediumFront);
+__device__ __forceinline__ float scatterDielectric(const Material& M, bool front, vec3 p, vec3 nf,
+                                                   vec3 sf, vec3& o, vec3& d, vec3& beta,
+                                                   float& lambda, int& medium, Rng& rng) {
+    const Medium& mi = mediumAt(mediumOn(M, front));
+    const Medium& mt = mediumAt(mediumOn(M, !front));
     if (lambda == 0.0f && (mi.cauchyB > 0.0f || mt.cauchyB > 0.0f)) {
         // First dispersive interface: commit the path to one wavelength. The RGB weight has an
         // expected value of (1,1,1), so white light stays white on average while the refraction
@@ -405,11 +442,58 @@ __device__ __forceinline__ void scatterDielectric(const Material& M, bool front,
     if (rng.next() < F) {
         d = normalize(d + s * (2.0f * cosI));
         o = p + nf * kRayEps;
+        medium = mediumOn(M, front);
     } else {
         d = normalize(d * eta + s * (eta * cosI - cosT));
         o = p - nf * kRayEps;
+        medium = mediumOn(M, !front);
         if (kRadiance) beta *= eta * eta;
     }
+    return 1.0f - F;
+}
+
+// Media that scatter light (wax, marble, milk, skin): subsurface scattering. A photon that enters
+// one goes on a random walk: it flies until it collides, is absorbed there or sent off in a random
+// direction, and so on until it reaches the surface and gets out. photonBounce does one step at a
+// time. How the camera sees that light is explained at depositPhoton.
+struct Walk {
+    int medium;  // the medium the photon is in
+    int steps;   // of its walk there: 0 until its first collision
+};
+
+// Distance to the photon's next collision. Each colour has its own mean free path. The distance is
+// drawn for one of them, picked in proportion to the photon's power in it, and passThrough and
+// collide weigh all three by how likely the outcome was over that choice. This keeps the photon's
+// total power the same all along its walk: only its colour shifts, so no photon gets so bright
+// that it shows up as a speck.
+__device__ __forceinline__ float collisionDistance(const Medium& m, vec3 beta, Rng& rng) {
+    const vec3 s = extinction(m);
+    const float u = rng.next() * sumComp(beta);
+    const float c = u < beta.x ? s.x : u < beta.x + beta.y ? s.y : s.z;
+    return c > 0.0f ? -logf(1.0f - rng.next()) / c : kInf;
+}
+
+// The photon got as far as t, where it met a surface, without a collision.
+__device__ __forceinline__ void passThrough(const Medium& m, float t, vec3& beta) {
+    const vec3 b = beta * expNeg(extinction(m) * t);
+    beta = b * (sumComp(beta) / fmaxf(sumComp(b), 1e-30f));
+}
+
+// The photon collides at distance t. Returns false if it is absorbed; otherwise it goes on in a
+// uniformly distributed direction. (Its power can be next to nothing already: a photon that a walk
+// has turned blue may then draw a red wavelength in dispersive glass. Dividing by that would give NaN.)
+__device__ __forceinline__ bool collide(const Medium& m, float t, vec3& o, vec3& d, vec3& beta, Rng& rng) {
+    const vec3 b = beta * expNeg(extinction(m) * t);
+    const vec3 bNew = b * m.sigmaS;
+    const float scattered = sumComp(bNew);
+    if (scattered < 1e-30f || rng.next() * dot(b, extinction(m)) >= scattered) return false;
+    beta = bNew * (sumComp(beta) / scattered);
+    o += d * t;
+    const float z = 1.0f - 2.0f * rng.next();
+    const float phi = 2.0f * kPi * rng.next();
+    const float r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+    d = vec3(r * cosf(phi), r * sinf(phi), z);
+    return true;
 }
 
 // GGX (Trowbridge-Reitz) microfacet distribution with roughness a, for cos(theta_m) = c, and
@@ -511,8 +595,9 @@ __device__ __forceinline__ bool shadowed(vec3 p, vec3 nf, vec3 lp, vec3 ln) {
 
 // Next-event estimation: one shadow ray to a point on a light. Light that reaches p only
 // through glass is blocked here; it arrives via photons instead (that is the caustic). The light
-// must be above the geometric surface (normal nf); the shading normal sf gives the cosine.
-__device__ vec3 directLight(vec3 p, vec3 nf, vec3 sf, float uSel, float u1, float u2) {
+// must be above the geometric surface (normal nf); the shading normal sf gives the cosine. 'medium'
+// is the medium on that side, which the shadow ray travels through.
+__device__ vec3 directLight(int medium, vec3 p, vec3 nf, vec3 sf, float uSel, float u1, float u2) {
     const Light& L = lightAt(selectLight(uSel));
     vec3 lp, ln;
     sampleLightSurface(primAt(L.prim), u1, u2, lp, ln);
@@ -526,7 +611,9 @@ __device__ vec3 directLight(vec3 p, vec3 nf, vec3 sf, float uSel, float u1, floa
     if (cosS <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L.cosMax) return vec3(0.0f);
     if (shadowed(p, nf, lp, ln)) return vec3(0.0f);
     const float falloff = spotFalloff(cosL, L.cosMax, L.cosInner);
-    return L.Le * (falloff * cosS * cosL * L.area / (dist2 * L.pmf));
+    vec3 light = L.Le * (falloff * cosS * cosL * L.area / (dist2 * L.pmf));
+    attenuate(mediumAt(medium), dist, light);
+    return light;
 }
 
 // Solid-angle density with which light sampling picks a point on emitter 'prim' seen at
@@ -540,7 +627,7 @@ __device__ __forceinline__ float lightPdf(int prim, float dist, float cosL) {
 // Next-event estimation on rough metal, combined with the BRDF-sampled bounce by the power
 // heuristic. Without it small bright lights would show up in glossy reflections only when a
 // randomly reflected ray happens to hit them, i.e. as fireflies.
-__device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 sf, vec3 wo, Rng& rng) {
+__device__ vec3 glossyDirect(const Material& M, int medium, vec3 p, vec3 nf, vec3 sf, vec3 wo, Rng& rng) {
     const Light& L = lightAt(selectLight(rng.next()));
     vec3 lp, ln;
     sampleLightSurface(primAt(L.prim), rng.next(), rng.next(), lp, ln);
@@ -563,7 +650,9 @@ __device__ vec3 glossyDirect(const Material& M, vec3 p, vec3 nf, vec3 sf, vec3 w
     const float pdfBrdf = D * hn / (4.0f * dot(wi, h));
     const float mis = pdfLight * pdfLight / (pdfLight * pdfLight + pdfBrdf * pdfBrdf);
     const float falloff = spotFalloff(cosL, L.cosMax, L.cosInner);
-    return M.albedo * L.Le * (falloff * f * cosI * mis / pdfLight);
+    vec3 light = M.albedo * L.Le * (falloff * f * cosI * mis / pdfLight);
+    attenuate(mediumAt(medium), dist, light);
+    return light;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,10 +714,19 @@ __device__ __forceinline__ void atomicAddFloat4(float4* a, float4 v) {
 #endif
 }
 
+// What a visible point gathers, in vpNrm's w. On a diffuse surface it is the light arriving there.
+// On the surface of a scattering medium it is the light leaving: photons deposit the power they
+// carry out when their walk brings them to the surface. Light that has been scattered a few times
+// has forgotten where it came from, so it leaves evenly in all directions, but for the Fresnel
+// transmittance (exitScale in gpu_data.cpp), and the camera sees the same light from everywhere.
+constexpr float kGatherArriving = 0.0f;
+constexpr float kGatherLeaving = 1.0f;
+
 // Add a photon's flux to every visible point whose gather sphere contains it. The bucket also
 // holds points of other cells that hash to it; the distance test rejects nearly all of them, and
 // the cell tag makes sure a point that has two of its cells in this bucket counts only once.
-__device__ void depositPhoton(const Buffers& B, vec3 p, vec3 wi, vec3 power, float invCell) {
+// wi points to the side of the surface that the visible point must be on.
+__device__ void depositPhoton(const Buffers& B, vec3 p, vec3 wi, vec3 power, float gather, float invCell) {
     const int cx = (int)floorf(p.x * invCell);
     const int cy = (int)floorf(p.y * invCell);
     const int cz = (int)floorf(p.z * invCell);
@@ -645,6 +743,7 @@ __device__ void depositPhoton(const Buffers& B, vec3 p, vec3 wi, vec3 power, flo
         if ((unsigned)(ox | oy | oz) > 1u || (tagged & 7) != (ox | (oy << 1) | (oz << 2))) continue;
         const int vp = tagged >> 3;
         const float4 n = B.vpNrm[vp];
+        if (n.w != gather) continue;
         if (n.x * wi.x + n.y * wi.y + n.z * wi.z <= 0.0f) continue;  // arrived from behind
         atomicAddFloat4(&B.phi[vp], make_float4(power.x, power.y, power.z, 1.0f));
     }
@@ -669,7 +768,9 @@ __device__ __forceinline__ void cameraRay(float px, float py, float lu, float lv
 }
 
 // 1) Camera pass: follow specular bounces to the first diffuse surface, add direct light there
-//    and store the visible point that photons will be gathered at.
+//    and store the visible point that photons will be gathered at. The surface of a scattering
+//    medium has a visible point too, for the light that comes out of it.
+template <bool kTranslucent>
 __global__ void kCamera(Buffers B, int pass) {
     loadScene(B.scene);
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -693,7 +794,10 @@ __global__ void kCamera(Buffers B, int pass) {
     vec3 beta(1.0f), L(0.0f);
     float lambda = 0.0f, pathLen = 0.0f;
     float misPdf = 0.0f;  // direction pdf of the last bounce if it was off rough metal, else 0
-    float4 vp = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+    bool found = false;   // the visible point: its position, normal, weight, distance and kGather*
+    vec3 vp(0.0f), vpN(0.0f), vpBeta(0.0f);
+    float vpDist = 0.0f, vpGather = kGatherArriving;
+    bool entered = false;  // the path has just entered a scattering medium, at vp
 
     for (int depth = 0; depth < c_k.maxCameraDepth; ++depth) {
         float t;
@@ -703,10 +807,25 @@ __global__ void kCamera(Buffers B, int pass) {
         vec3 n, ns;
         const Material& M = matAt(surfaceAt(prim, p, n, ns));
         const bool front = dot(d, n) < 0.0f;
-        const vec3 nf = front ? n : -n;
-        const vec3 sf = front ? ns : -ns;
+        vec3 nf = front ? n : -n;
+        vec3 sf = front ? ns : -ns;
+        int medium = mediumOn(M, front);
+        if (entered) {
+            // The path has crossed a scattering medium. The light that comes back along it was
+            // either scattered inside, and then it is gathered where the path went in, or it came
+            // straight through from here. Follow one of the two, chosen by how much gets through.
+            const vec3 through = expNeg(extinction(mediumAt(medium)) * t);
+            const float q = fmaxf(1.0f - sumComp(through) * (1.0f / 3.0f), 0.25f);
+            if (rng.next() < q) {
+                vpBeta *= 1.0f / q;
+                found = true;
+                break;
+            }
+            beta *= 1.0f / (1.0f - q);
+            entered = false;
+        }
         pathLen += t;
-        absorb(M, front, t, beta);
+        attenuate(mediumAt(medium), t, beta);
 
         if (M.type == MAT_EMISSIVE) {
             if (front) {
@@ -721,29 +840,63 @@ __global__ void kCamera(Buffers B, int pass) {
             break;
         }
         if (M.type == MAT_DIFFUSE) {
-            const vec3 f = albedoAt(M, p) * kInvPi;
-            L += beta * f * directLight(p, nf, sf, rng.next(), ld(4), ld(5));
-            float r = B.radius[pix];
-            if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
-                r = fmaxf(c_k.initialRadiusPx * c_k.pixelAngle * pathLen, 1e-5f);
-                B.radius[pix] = r;
+            vec3 f = albedoAt(M, p) * kInvPi;
+            const vec3 ft = transmissionOf<kTranslucent>(M) * kInvPi;
+            const float share = luminance(ft);
+            if (share > 0.0f) {
+                // A thin sheet shows the light that falls on this side and on the other. Take one
+                // side, by how much of its light reaches the camera, and treat it as an ordinary
+                // diffuse surface.
+                const float q = share / (share + luminance(f));
+                if (rng.next() < q) {
+                    f = ft * (1.0f / q);
+                    nf = -nf;
+                    sf = -sf;
+                    medium = mediumOn(M, !front);
+                } else {
+                    f *= 1.0f / (1.0f - q);
+                }
             }
-            vp = make_float4(p.x, p.y, p.z, r * r);
-            B.vpNrm[pix] = make_float4(nf.x, nf.y, nf.z, 0.0f);
-            const vec3 w = beta * f;
-            B.vpW[pix] = make_float4(w.x, w.y, w.z, 0.0f);
+            L += beta * f * directLight(medium, p, nf, sf, rng.next(), ld(4), ld(5));
+            vp = p;
+            vpN = nf;
+            vpBeta = beta * f;
+            vpDist = pathLen;
+            vpGather = kGatherArriving;
+            found = true;
             break;
         }
         if (M.type == MAT_MIRROR) {
-            if (M.roughness > 0.0f) L += beta * glossyDirect(M, p, nf, sf, -d, rng);
+            if (M.roughness > 0.0f) L += beta * glossyDirect(M, medium, p, nf, sf, -d, rng);
             if (!reflectMetal(M, p, nf, sf, o, d, beta, misPdf, rng)) break;
         } else {
             misPdf = 0.0f;
-            scatterDielectric<true>(M, front, p, nf, sf, o, d, beta, lambda, rng);
+            const vec3 betaIn = beta;
+            int next;
+            scatterDielectric<true>(M, front, p, nf, sf, o, d, beta, lambda, next, rng);
+            if (next != medium && scatters<kTranslucent>(mediumAt(next))) {
+                vp = p;
+                vpN = nf;
+                vpBeta = betaIn * (front ? M.exitFront : M.exitBack);
+                vpDist = pathLen;
+                vpGather = kGatherLeaving;
+                entered = true;
+            }
         }
     }
 
-    B.vpPos[pix] = vp;
+    float4 pos = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+    if (found) {
+        float r = B.radius[pix];
+        if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
+            r = fmaxf(c_k.initialRadiusPx * c_k.pixelAngle * vpDist, 1e-5f);
+            B.radius[pix] = r;
+        }
+        pos = make_float4(vp.x, vp.y, vp.z, r * r);
+        B.vpNrm[pix] = make_float4(vpN.x, vpN.y, vpN.z, vpGather);
+        B.vpW[pix] = make_float4(vpBeta.x, vpBeta.y, vpBeta.z, 0.0f);
+    }
+    B.vpPos[pix] = pos;
     const float4 acc = B.ld[pix];
     B.ld[pix] = make_float4(acc.x + L.x, acc.y + L.y, acc.z + L.z, 0.0f);
 }
@@ -818,7 +971,8 @@ __global__ void kGridFill(Buffers B, int numPixels) {
 }
 
 // 3) Photon pass: emit photons from the lights and splat them at every diffuse bounce after the
-//    first. Photons that went through glass before landing are what form the caustics.
+//    first, and wherever they come out of a scattering medium. Photons that went through glass
+//    before landing are what form the caustics.
 
 // Start photon number 'index' of this pass: its random stream, and its origin, direction and
 // power on a light. Emission (light choice, position, direction) uses randomised quasi-Monte
@@ -826,7 +980,7 @@ __global__ void kGridFill(Buffers B, int numPixels) {
 // stratifies emission (smoother caustics than plain random numbers) without the striped aliasing
 // one global sequence produces inside strongly magnifying caustics.
 __device__ __forceinline__ void emitPhoton(int index, uint32_t passSeed, uint32_t passHash, vec3& o,
-                                           vec3& d, vec3& beta, Rng& rng) {
+                                           vec3& d, vec3& beta, Walk& walk, Rng& rng) {
     rng = Rng(pcgHash((uint32_t)index * 0x9E3779B9u ^ passSeed));
     float u[5];
 #pragma unroll
@@ -841,12 +995,24 @@ __device__ __forceinline__ void emitPhoton(int index, uint32_t passSeed, uint32_
     o = lp + ln * kRayEps;
     d = sampleCosine(ln, u[2], u[3], L.sin2Max);
     beta = L.Le * (spotFalloff(dot(d, ln), L.cosMax, L.cosInner) * L.area * kPi * L.sin2Max / L.pmf);
+    walk.medium = matAt(primAt(L.prim).material).mediumFront;
+    walk.steps = 0;
 }
 
 // One segment of a photon path: trace to the next surface, deposit there if it is diffuse and
-// not the first hit, and scatter. Returns false when the path ends.
-__device__ __forceinline__ bool photonBounce(const Buffers& B, int depth, float invCell, vec3& o,
-                                             vec3& d, vec3& beta, float& lambda, Rng& rng) {
+// not the first hit, and scatter. In a scattering medium most segments end in a collision instead.
+// 'depth' counts surfaces, but for those that keep the photon on a walk, which has its own limit.
+// Returns false when the path ends.
+template <bool kTranslucent>
+__device__ __forceinline__ bool photonBounce(const Buffers& B, int& depth, float invCell, vec3& o, vec3& d,
+                                             vec3& beta, float& lambda, Walk& walk, Rng& rng) {
+    const Medium& in = mediumAt(walk.medium);
+    const bool walking = scatters<kTranslucent>(in);
+    if (walking) {
+        const float reach = collisionDistance(in, beta, rng);
+        if (!surfaceWithin(in, o, d, reach))
+            return collide(in, reach, o, d, beta, rng) && ++walk.steps < c_k.maxWalkSteps;
+    }
     float t;
     int prim;
     if (!traceClosest(o, d, t, prim)) return false;
@@ -856,34 +1022,58 @@ __device__ __forceinline__ bool photonBounce(const Buffers& B, int depth, float 
     const bool front = dot(d, n) < 0.0f;
     const vec3 nf = front ? n : -n;
     const vec3 sf = front ? ns : -ns;
-    absorb(M, front, t, beta);
+    walk.medium = mediumOn(M, front);
+    if (walking) passThrough(in, t, beta);
+    else attenuate(mediumAt(walk.medium), t, beta);
 
     if (M.type == MAT_EMISSIVE) return false;
     if (M.type == MAT_DIFFUSE) {
-        // Direct light (depth 0) is already handled by next-event estimation.
-        if (depth > 0) depositPhoton(B, p, -d, beta, invCell);
+        // Direct light (straight from the lamp) is already handled by next-event estimation.
+        if (depth > 0 || walk.steps > 0) depositPhoton(B, p, -d, beta, kGatherArriving, invCell);
         // Russian roulette keeps photon power roughly constant.
         const vec3 bNew = beta * albedoAt(M, p);
         const float lOld = luminance(beta);
         const float q = lOld > 0.0f ? fmaxf(0.0f, 1.0f - luminance(bNew) / lOld) : 1.0f;
-        if (rng.next() < q) return false;
-        beta = bNew * (1.0f / (1.0f - q));
-        d = sampleCosine(nf, rng.next(), rng.next(), 1.0f);
-        o = p + nf * kRayEps;
-        return true;
-    }
-    if (M.type == MAT_MIRROR) {
+        const float u = rng.next();
+        vec3 side = nf;
+        if (u < q) {
+            // Not reflected: absorbed, or passed on by a thin sheet.
+            const vec3 bThrough = beta * transmissionOf<kTranslucent>(M);
+            const float share = lOld > 1e-30f ? luminance(bThrough) / lOld : 0.0f;
+            if (u >= share) return false;
+            beta = bThrough * (1.0f / share);
+            side = -nf;
+            walk.medium = mediumOn(M, !front);
+        } else {
+            beta = bNew * (1.0f / (1.0f - q));
+        }
+        walk.steps = 0;  // camera paths that come here straight through the medium see this surface
+        d = sampleCosine(side, rng.next(), rng.next(), 1.0f);
+        o = p + side * kRayEps;
+    } else if (M.type == MAT_MIRROR) {
         float pdf;
-        return reflectMetal(M, p, nf, sf, o, d, beta, pdf, rng);
+        if (!reflectMetal(M, p, nf, sf, o, d, beta, pdf, rng)) return false;
+    } else {
+        const int from = walk.medium;
+        const float share = scatterDielectric<false>(M, front, p, nf, sf, o, d, beta, lambda, walk.medium, rng);
+        if (walk.steps > 0) {
+            // The walk has reached the surface. Whether this photon gets out or is turned back,
+            // deposit the share that gets out on average: less noise than all or nothing. Light
+            // that crossed the medium without a collision (steps == 0) is left to the camera
+            // paths that go straight through too.
+            if (share > 0.0f) depositPhoton(B, p, -nf, beta * share, kGatherLeaving, invCell);
+            if (walk.medium == from) return ++walk.steps < c_k.maxWalkSteps;
+            walk.steps = 0;
+        }
     }
-    scatterDielectric<false>(M, front, p, nf, sf, o, d, beta, lambda, rng);
-    return true;
+    return ++depth < c_k.maxPhotonDepth;
 }
 
 // Persistent kernel: just enough threads to fill the GPU, each tracing photon after photon. Photon
 // paths vary a lot in length (most end after a few bounces, a few run to the depth limit), and a
 // warp that traced a fixed set of 32 photons would keep running until its longest path ended,
 // with most of its lanes idle. Here a lane whose photon has ended takes the next one right away.
+template <bool kTranslucent>
 __global__ void __launch_bounds__(128) kPhotons(Buffers B, int pass, int numPhotons) {
     const float maxR = *B.maxRadius;
     if (!(maxR > 0.0f)) return;  // same for every thread
@@ -897,6 +1087,7 @@ __global__ void __launch_bounds__(128) kPhotons(Buffers B, int pass, int numPhot
     int depth = 0;
     vec3 o, d, beta;
     float lambda = 0.0f;
+    Walk walk{0, 0};
     Rng rng(0u);
 
     for (;;) {
@@ -910,7 +1101,7 @@ __global__ void __launch_bounds__(128) kPhotons(Buffers B, int pass, int numPhot
             if (photon == -1) {
                 const int index = base + __popc(need & ((1u << lane) - 1u));
                 if (index < numPhotons) {
-                    emitPhoton(index, passSeed, passHash, o, d, beta, rng);
+                    emitPhoton(index, passSeed, passHash, o, d, beta, walk, rng);
                     photon = index;
                     depth = 0;
                     lambda = 0.0f;
@@ -920,8 +1111,7 @@ __global__ void __launch_bounds__(128) kPhotons(Buffers B, int pass, int numPhot
             }
         }
         if (!__any_sync(0xffffffffu, photon >= 0)) break;
-        if (photon >= 0 &&
-            (!photonBounce(B, depth, invCell, o, d, beta, lambda, rng) || ++depth >= c_k.maxPhotonDepth))
+        if (photon >= 0 && !photonBounce<kTranslucent>(B, depth, invCell, o, d, beta, lambda, walk, rng))
             photon = -1;
     }
 }
@@ -1074,6 +1264,9 @@ struct CudaRenderer::Impl {
     int pass = 0;
     Constants k{};
     int photonBlocks = 0;  // grid size of the persistent photon kernel
+    // The kernels that trace rays, with or without the code for translucent scenes.
+    void (*camera)(Buffers, int) = nullptr;
+    void (*photons)(Buffers, int, int) = nullptr;
     void* sceneTables = nullptr;  // see loadScene
     size_t sceneBytes = 0;        // = shared memory per block for kernels that trace rays
     void* meshNodes = nullptr;    // see MeshData
@@ -1100,6 +1293,8 @@ CudaRenderer::CudaRenderer(const Scene& scene, const RenderSettings& settings) :
     // Check the scene and pack its tables (gpu_data.cpp, shared with the OpenCL backend).
     const GpuScene gs = prepareGpuScene(scene, settings);
     I.k = gs.constants;
+    I.camera = gs.translucent ? kCamera<true> : kCamera<false>;
+    I.photons = gs.translucent ? kPhotons<true> : kPhotons<false>;
     I.sceneBytes = gs.tables.size();
     CUDA_CHECK(cudaMalloc(&I.sceneTables, I.sceneBytes));
     CUDA_CHECK(cudaMemcpy(I.sceneTables, gs.tables.data(), I.sceneBytes, cudaMemcpyHostToDevice));
@@ -1148,7 +1343,7 @@ CudaRenderer::CudaRenderer(const Scene& scene, const RenderSettings& settings) :
     int device = 0, sms = 0, perSM = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, kPhotons, 128, I.sceneBytes));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, I.photons, 128, I.sceneBytes));
     I.photonBlocks = std::max(1, std::min(sms * std::max(perSM, 1), (settings.photonsPerPass + 127) / 128));
 
     for (cudaEvent_t& e : I.passDone)  // waiting on these sleeps instead of spinning a CPU core
@@ -1226,7 +1421,7 @@ void CudaRenderer::renderPass() {
 
     const dim3 tile(16, 8);
     const dim3 tiles((I.W + tile.x - 1) / tile.x, (I.H + tile.y - 1) / tile.y);
-    kCamera<<<tiles, tile, I.sceneBytes>>>(I.B, I.pass);
+    I.camera<<<tiles, tile, I.sceneBytes>>>(I.B, I.pass);
 
     // Grid cell size = largest gather diameter.
     size_t bytes = I.tempBytes;
@@ -1239,7 +1434,7 @@ void CudaRenderer::renderPass() {
     kGridFill<<<pixBlocks, 256>>>(I.B, I.numPixels);
 
     CUDA_CHECK(cudaMemsetAsync(I.B.photonNext, 0, sizeof(int)));
-    kPhotons<<<I.photonBlocks, 128, I.sceneBytes>>>(I.B, I.pass, I.rs.photonsPerPass);
+    I.photons<<<I.photonBlocks, 128, I.sceneBytes>>>(I.B, I.pass, I.rs.photonsPerPass);
     kUpdate<<<pixBlocks, 256>>>(I.B, I.numPixels, I.rs.alpha);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(done));

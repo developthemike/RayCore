@@ -43,6 +43,7 @@ HD vec3 cross(vec3 a, vec3 b) {
 HD float length(vec3 a) { return sqrtf(dot(a, a)); }
 HD vec3 normalize(vec3 a) { return a * (1.0f / sqrtf(dot(a, a))); }
 HD float maxComp(vec3 a) { return fmaxf(a.x, fmaxf(a.y, a.z)); }
+HD float sumComp(vec3 a) { return a.x + a.y + a.z; }
 HD vec3 vmax(vec3 a, vec3 b) { return vec3(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)); }
 HD vec3 vmin(vec3 a, vec3 b) { return vec3(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)); }
 HD float luminance(vec3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }

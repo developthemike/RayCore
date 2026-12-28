@@ -31,6 +31,7 @@ struct Constants {
     int sceneWords;            // size of the scene tables in 16-byte words
     int matOffset, mediaOffset, lightOffset;  // byte offsets of the tables (primitives at 0)
     int numTris, numBvhNodes;  // triangle meshes (0 = none)
+    int maxWalkSteps;
 };
 
 // Triangle meshes live in global GPU memory (they are too large for on-chip memory): a bounding
@@ -70,6 +71,7 @@ static_assert(sizeof(GpuBvhNode) == 32 && sizeof(GpuTriangle) == 48 && sizeof(Gp
 // (primitives, materials, media and lights, each 16-byte aligned) in one buffer, and the meshes.
 struct GpuScene {
     Constants constants;
+    bool translucent = false;  // has scattering media or thin sheets, which the kernels need extra code for
     std::vector<unsigned char> tables;
     std::vector<GpuBvhNode> bvh;
     std::vector<GpuTriangle> triangles;

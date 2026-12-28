@@ -12,7 +12,9 @@
 //                     skips a bounding group only when none of its rays comes near it, which
 //                     keeps its lanes on the same primitive; without it each ray skips on its own
 //   RC_FLOAT_ATOMICS  atomic float add (cl_ext_float_atomics) instead of a compare-and-swap loop
-// It also passes the host's sizes of the structs they share (RC_SIZEOF_<struct>).
+// It also passes the host's sizes of the structs they share (RC_SIZEOF_<struct>), and RC_TRANSLUCENT
+// if the scene has scattering media or thin sheets (CUDA: the template argument kTranslucent). The
+// code for them would slow the other scenes down by about a fifth, so those leave it out.
 //
 // Integer arithmetic is 32-bit only. Where the CUDA kernels use 64-bit integers (the sample
 // sequences and the cell hash), the code here computes the same bits from 32-bit halves: many GPUs
@@ -27,6 +29,9 @@
 #endif
 #ifndef RC_FLOAT_ATOMICS
 #define RC_FLOAT_ATOMICS 0
+#endif
+#ifndef RC_TRANSLUCENT
+#define RC_TRANSLUCENT 0
 #endif
 #if RC_SUBGROUPS && defined(cl_khr_subgroups)
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
@@ -67,11 +72,14 @@ typedef struct {
     int type, checker, mediumFront, mediumBack;
     Vec3 albedo, albedo2, emission;
     float checkerSize, cosMax, cosInner, roughness;
+    Vec3 transmission;
+    float exitFront, exitBack;
 } Material;
 
 typedef struct {
     float ior, cauchyA, cauchyB;
-    Vec3 sigmaA;
+    Vec3 sigmaA, sigmaS;
+    int firstPrim, endPrim, inMesh;
 } Medium;
 
 typedef struct {
@@ -99,6 +107,7 @@ typedef struct {
     int sceneWords;
     int matOffset, mediaOffset, lightOffset;
     int numTris, numBvhNodes;
+    int maxWalkSteps;
 } Constants;
 
 // Triangle meshes (gpu_data.h): GpuBvhNode is two float4s (lo, first | hi, count), GpuTriangle
@@ -120,6 +129,7 @@ RC_CHECK_SIZE(Constants);
 static inline float3 unitv(float3 a) { return a * rsqrt(dot(a, a)); }
 static inline float len3(float3 a) { return sqrt(dot(a, a)); }
 static inline float luminance(float3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+static inline float sumComp(float3 a) { return a.x + a.y + a.z; }
 
 static inline void makeBasis(float3 n, float3* t, float3* b) {
     const float s = copysign(1.0f, n.z);
@@ -467,6 +477,18 @@ static inline bool occluded(const Scene* S, float3 o, float3 d, float tMax) {
     return S->k->numTris > 0 && traceMesh(S, o, d, &tMax, true) >= 0;
 }
 
+static inline bool surfaceWithin(const Scene* S, __local const Medium* m, float3 o, float3 d, float reach) {
+    for (int i = m->firstPrim; i < m->endPrim; ++i) {
+        __local const Primitive* P = S->prims + i;
+        if (P->type == PRIM_BOUND) {
+            if (!hitBound(P, o, d, reach)) i += P->skip;
+            continue;
+        }
+        if (intersectPrim(P, o, d, reach) < reach) return true;
+    }
+    return m->inMesh && traceMesh(S, o, d, &reach, true) >= 0;
+}
+
 // Material, geometric normal *n and shading normal *ns at p on the surface traceClosest found.
 static inline int surfaceAt(const Scene* S, int prim, float3 p, float3* n, float3* ns) {
     if (prim >= 0) {
@@ -502,8 +524,23 @@ static inline float3 albedoAt(__local const Material* M, float3 p) {
     return V3(M->albedo);
 }
 
-static inline void absorb(const Scene* S, __local const Material* M, bool front, float t, float3* beta) {
-    const float3 s = V3(S->media[front ? M->mediumFront : M->mediumBack].sigmaA);
+static inline int mediumOn(__local const Material* M, bool front) {
+    return front ? M->mediumFront : M->mediumBack;
+}
+
+static inline bool scatters(__local const Medium* m) {
+    return RC_TRANSLUCENT && (m->sigmaS.x > 0.0f || m->sigmaS.y > 0.0f || m->sigmaS.z > 0.0f);
+}
+
+// The share of light a diffuse surface passes to its other side (0 unless it is a thin sheet).
+static inline float3 transmissionOf(__local const Material* M) {
+    return RC_TRANSLUCENT ? V3(M->transmission) : (float3)(0.0f);
+}
+
+static inline float3 extinction(__local const Medium* m) { return V3(m->sigmaA) + V3(m->sigmaS); }
+
+static inline void attenuate(__local const Medium* m, float t, float3* beta) {
+    const float3 s = extinction(m);
     if (s.x > 0.0f || s.y > 0.0f || s.z > 0.0f) *beta *= exp(-(s * t));
 }
 
@@ -516,12 +553,13 @@ static inline float iorAt(__local const Medium* m, float lambda) {
 }
 
 // Smooth dielectric interface. radiance = true for camera paths (CUDA: the template argument).
-// nf: geometric normal on the side the ray came from; sf: shading normal on that side.
-static inline void scatterDielectric(const Scene* S, __local const Material* M, bool front, float3 p,
-                                     float3 nf, float3 sf, float3* o, float3* d, float3* beta,
-                                     float* lambda, Rng* rng, bool radiance) {
-    __local const Medium* mi = S->media + (front ? M->mediumFront : M->mediumBack);
-    __local const Medium* mt = S->media + (front ? M->mediumBack : M->mediumFront);
+// nf: geometric normal on the side the ray came from; sf: shading normal on that side. Returns the
+// share of light that is refracted; *medium receives the medium the path goes on in.
+static inline float scatterDielectric(const Scene* S, __local const Material* M, bool front, float3 p,
+                                      float3 nf, float3 sf, float3* o, float3* d, float3* beta,
+                                      float* lambda, int* medium, Rng* rng, bool radiance) {
+    __local const Medium* mi = S->media + mediumOn(M, front);
+    __local const Medium* mt = S->media + mediumOn(M, !front);
     if (*lambda == 0.0f && (mi->cauchyB > 0.0f || mt->cauchyB > 0.0f)) {
         *lambda = kLambdaMin + rngNext(rng) * (kLambdaMax - kLambdaMin);
         *beta *= wavelengthToRGB(*lambda) * V3(S->k->spectralNorm);
@@ -541,11 +579,46 @@ static inline void scatterDielectric(const Scene* S, __local const Material* M, 
     if (rngNext(rng) < F) {
         *d = unitv(*d + s * (2.0f * cosI));
         *o = p + nf * kRayEps;
+        *medium = mediumOn(M, front);
     } else {
         *d = unitv(*d * eta + s * (eta * cosI - cosT));
         *o = p - nf * kRayEps;
+        *medium = mediumOn(M, !front);
         if (radiance) *beta *= eta * eta;
     }
+    return 1.0f - F;
+}
+
+// Scattering media: the random walk of a photon.
+typedef struct {
+    int medium;  // the medium the photon is in
+    int steps;   // of its walk there: 0 until its first collision
+} Walk;
+
+static inline float collisionDistance(__local const Medium* m, float3 beta, Rng* rng) {
+    const float3 s = extinction(m);
+    const float u = rngNext(rng) * sumComp(beta);
+    const float c = u < beta.x ? s.x : u < beta.x + beta.y ? s.y : s.z;
+    return c > 0.0f ? -log(1.0f - rngNext(rng)) / c : kInf;
+}
+
+static inline void passThrough(__local const Medium* m, float t, float3* beta) {
+    const float3 b = *beta * exp(-(extinction(m) * t));
+    *beta = b * (sumComp(*beta) / fmax(sumComp(b), 1e-30f));
+}
+
+static inline bool collide(__local const Medium* m, float t, float3* o, float3* d, float3* beta, Rng* rng) {
+    const float3 b = *beta * exp(-(extinction(m) * t));
+    const float3 bNew = b * V3(m->sigmaS);
+    const float scattered = sumComp(bNew);
+    if (scattered < 1e-30f || rngNext(rng) * dot(b, extinction(m)) >= scattered) return false;
+    *beta = bNew * (sumComp(*beta) / scattered);
+    *o += *d * t;
+    const float z = 1.0f - 2.0f * rngNext(rng);
+    const float phi = 2.0f * kPi * rngNext(rng);
+    const float r = sqrt(fmax(0.0f, 1.0f - z * z));
+    *d = (float3)(r * cos(phi), r * sin(phi), z);
+    return true;
 }
 
 static inline float ggxD(float a, float c) {
@@ -632,7 +705,8 @@ static inline bool shadowed(const Scene* S, float3 p, float3 nf, float3 lp, floa
     return occluded(S, o, s * (1.0f / l), l);
 }
 
-static float3 directLight(const Scene* S, float3 p, float3 nf, float3 sf, float uSel, float u1, float u2) {
+static float3 directLight(const Scene* S, int medium, float3 p, float3 nf, float3 sf, float uSel, float u1,
+                          float u2) {
     __local const Light* L = S->lights + selectLight(S, uSel);
     float3 lp, ln;
     sampleLightSurface(S->prims + L->prim, u1, u2, &lp, &ln);
@@ -646,7 +720,9 @@ static float3 directLight(const Scene* S, float3 p, float3 nf, float3 sf, float 
     if (cosS <= 0.0f || dot(wi, nf) <= 0.0f || cosL <= L->cosMax) return (float3)(0.0f);
     if (shadowed(S, p, nf, lp, ln)) return (float3)(0.0f);
     const float falloff = spotFalloff(cosL, L->cosMax, L->cosInner);
-    return V3(L->Le) * (falloff * cosS * cosL * L->area / (dist2 * L->pmf));
+    float3 light = V3(L->Le) * (falloff * cosS * cosL * L->area / (dist2 * L->pmf));
+    attenuate(S->media + medium, dist, &light);
+    return light;
 }
 
 static inline float lightPdf(const Scene* S, int prim, float dist, float cosL) {
@@ -657,8 +733,8 @@ static inline float lightPdf(const Scene* S, int prim, float dist, float cosL) {
     return 0.0f;
 }
 
-static float3 glossyDirect(const Scene* S, __local const Material* M, float3 p, float3 nf, float3 sf,
-                           float3 wo, Rng* rng) {
+static float3 glossyDirect(const Scene* S, __local const Material* M, int medium, float3 p, float3 nf,
+                           float3 sf, float3 wo, Rng* rng) {
     __local const Light* L = S->lights + selectLight(S, rngNext(rng));
     const float u1 = rngNext(rng);
     const float u2 = rngNext(rng);
@@ -683,7 +759,9 @@ static float3 glossyDirect(const Scene* S, __local const Material* M, float3 p, 
     const float pdfBrdf = D * hn / (4.0f * dot(wi, h));
     const float mis = pdfLight * pdfLight / (pdfLight * pdfLight + pdfBrdf * pdfBrdf);
     const float falloff = spotFalloff(cosL, L->cosMax, L->cosInner);
-    return V3(M->albedo) * V3(L->Le) * (falloff * f * cosI * mis / pdfLight);
+    float3 light = V3(M->albedo) * V3(L->Le) * (falloff * f * cosI * mis / pdfLight);
+    attenuate(S->media + medium, dist, &light);
+    return light;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -770,7 +848,12 @@ typedef struct {
     float invCell;
 } Grid;
 
-static inline void depositPhoton(const Grid* G, float3 p, float3 wi, float3 power) {
+// What a visible point gathers, in vpNrm's w: the light arriving at a diffuse surface, or the light
+// leaving a scattering medium.
+#define GATHER_ARRIVING 0.0f
+#define GATHER_LEAVING 1.0f
+
+static inline void depositPhoton(const Grid* G, float3 p, float3 wi, float3 power, float gather) {
     const int cx = (int)floor(p.x * G->invCell);
     const int cy = (int)floor(p.y * G->invCell);
     const int cz = (int)floor(p.z * G->invCell);
@@ -787,6 +870,7 @@ static inline void depositPhoton(const Grid* G, float3 p, float3 wi, float3 powe
         if ((uint)(ox | oy | oz) > 1u || (tagged & 7) != (ox | (oy << 1) | (oz << 2))) continue;
         const int vp = tagged >> 3;
         const float4 n = G->vpNrm[vp];
+        if (n.w != gather) continue;
         if (n.x * wi.x + n.y * wi.y + n.z * wi.z <= 0.0f) continue;  // arrived from behind
         atomicAddFloat4(G->phi + vp, (float4)(power, 1.0f));
     }
@@ -840,7 +924,10 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
     float3 beta = (float3)(1.0f), L = (float3)(0.0f);
     float lambda = 0.0f, pathLen = 0.0f;
     float misPdf = 0.0f;  // direction pdf of the last bounce if it was off rough metal, else 0
-    float4 vp = (float4)(0.0f, 0.0f, 0.0f, -1.0f);
+    bool found = false;   // the visible point: its position, normal, weight, distance and GATHER_*
+    float3 vp = (float3)(0.0f), vpN = (float3)(0.0f), vpBeta = (float3)(0.0f);
+    float vpDist = 0.0f, vpGather = GATHER_ARRIVING;
+    bool entered = false;  // the path has just entered a scattering medium, at vp
 
     for (int depth = 0; depth < k->maxCameraDepth; ++depth) {
         float t;
@@ -850,10 +937,22 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
         float3 n, ns;
         __local const Material* M = S->mats + surfaceAt(S, prim, p, &n, &ns);
         const bool front = dot(d, n) < 0.0f;
-        const float3 nf = front ? n : -n;
-        const float3 sf = front ? ns : -ns;
+        float3 nf = front ? n : -n;
+        float3 sf = front ? ns : -ns;
+        int medium = mediumOn(M, front);
+        if (entered) {
+            const float3 through = exp(-(extinction(S->media + medium) * t));
+            const float q = fmax(1.0f - sumComp(through) * (1.0f / 3.0f), 0.25f);
+            if (rngNext(&rng) < q) {
+                vpBeta *= 1.0f / q;
+                found = true;
+                break;
+            }
+            beta *= 1.0f / (1.0f - q);
+            entered = false;
+        }
         pathLen += t;
-        absorb(S, M, front, t, &beta);
+        attenuate(S->media + medium, t, &beta);
 
         if (M->type == MAT_EMISSIVE) {
             if (front) {
@@ -868,30 +967,62 @@ void kCamera(__global const float4* tables, __local float4* sceneLocal, __consta
             break;
         }
         if (M->type == MAT_DIFFUSE) {
-            const float3 f = albedoAt(M, p) * kInvPi;
-            const float uSel = rngNext(&rng);
-            L += beta * f * directLight(S, p, nf, sf, uSel, pixelSample(k, pass, pixSeed, 4),
-                                        pixelSample(k, pass, pixSeed, 5));
-            float r = radius[pix];
-            if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
-                r = fmax(k->initialRadiusPx * k->pixelAngle * pathLen, 1e-5f);
-                radius[pix] = r;
+            float3 f = albedoAt(M, p) * kInvPi;
+            const float3 ft = transmissionOf(M) * kInvPi;
+            const float share = luminance(ft);
+            if (share > 0.0f) {
+                const float q = share / (share + luminance(f));
+                if (rngNext(&rng) < q) {
+                    f = ft * (1.0f / q);
+                    nf = -nf;
+                    sf = -sf;
+                    medium = mediumOn(M, !front);
+                } else {
+                    f *= 1.0f / (1.0f - q);
+                }
             }
-            vp = (float4)(p, r * r);
-            vpNrm[pix] = (float4)(nf, 0.0f);
-            vpW[pix] = (float4)(beta * f, 0.0f);
+            const float uSel = rngNext(&rng);
+            L += beta * f * directLight(S, medium, p, nf, sf, uSel, pixelSample(k, pass, pixSeed, 4),
+                                        pixelSample(k, pass, pixSeed, 5));
+            vp = p;
+            vpN = nf;
+            vpBeta = beta * f;
+            vpDist = pathLen;
+            vpGather = GATHER_ARRIVING;
+            found = true;
             break;
         }
         if (M->type == MAT_MIRROR) {
-            if (M->roughness > 0.0f) L += beta * glossyDirect(S, M, p, nf, sf, -d, &rng);
+            if (M->roughness > 0.0f) L += beta * glossyDirect(S, M, medium, p, nf, sf, -d, &rng);
             if (!reflectMetal(M, p, nf, sf, &o, &d, &beta, &misPdf, &rng)) break;
         } else {
             misPdf = 0.0f;
-            scatterDielectric(S, M, front, p, nf, sf, &o, &d, &beta, &lambda, &rng, true);
+            const float3 betaIn = beta;
+            int next;
+            scatterDielectric(S, M, front, p, nf, sf, &o, &d, &beta, &lambda, &next, &rng, true);
+            if (next != medium && scatters(S->media + next)) {
+                vp = p;
+                vpN = nf;
+                vpBeta = betaIn * (front ? M->exitFront : M->exitBack);
+                vpDist = pathLen;
+                vpGather = GATHER_LEAVING;
+                entered = true;
+            }
         }
     }
 
-    vpPos[pix] = vp;
+    float4 pos = (float4)(0.0f, 0.0f, 0.0f, -1.0f);
+    if (found) {
+        float r = radius[pix];
+        if (r <= 0.0f) {  // first visible point of this pixel: radius ~ pixel footprint
+            r = fmax(k->initialRadiusPx * k->pixelAngle * vpDist, 1e-5f);
+            radius[pix] = r;
+        }
+        pos = (float4)(vp, r * r);
+        vpNrm[pix] = (float4)(vpN, vpGather);
+        vpW[pix] = (float4)(vpBeta, 0.0f);
+    }
+    vpPos[pix] = pos;
     const float4 acc = ldSum[pix];
     ldSum[pix] = (float4)(acc.x + L.x, acc.y + L.y, acc.z + L.z, 0.0f);
 }
@@ -1040,7 +1171,7 @@ static inline float photonSample(__constant Constants* k, int index, uint passHa
 }
 
 static inline void emitPhoton(const Scene* S, int index, uint passSeed, uint passHash, float3* o,
-                              float3* d, float3* beta, Rng* rng) {
+                              float3* d, float3* beta, Walk* walk, Rng* rng) {
     rng->state = pcgHash((uint)index * 0x9E3779B9u ^ passSeed);
     __constant Constants* k = S->k;
     const float u0 = photonSample(k, index, passHash, 0);
@@ -1055,10 +1186,19 @@ static inline void emitPhoton(const Scene* S, int index, uint passSeed, uint pas
     *d = sampleCosine(ln, u2, u3, L->sin2Max);
     *beta = V3(L->Le) * (spotFalloff(dot(*d, ln), L->cosMax, L->cosInner) * L->area * kPi *
                          L->sin2Max / L->pmf);
+    walk->medium = S->mats[S->prims[L->prim].material].mediumFront;
+    walk->steps = 0;
 }
 
-static inline bool photonBounce(const Scene* S, const Grid* G, int depth, float3* o, float3* d,
-                                float3* beta, float* lambda, Rng* rng) {
+static inline bool photonBounce(const Scene* S, const Grid* G, int* depth, float3* o, float3* d,
+                                float3* beta, float* lambda, Walk* walk, Rng* rng) {
+    __local const Medium* in = S->media + walk->medium;
+    const bool walking = scatters(in);
+    if (walking) {
+        const float reach = collisionDistance(in, *beta, rng);
+        if (!surfaceWithin(S, in, *o, *d, reach))
+            return collide(in, reach, o, d, beta, rng) && ++walk->steps < S->k->maxWalkSteps;
+    }
     float t;
     int prim;
     if (!traceClosest(S, *o, *d, &t, &prim)) return false;
@@ -1068,30 +1208,49 @@ static inline bool photonBounce(const Scene* S, const Grid* G, int depth, float3
     const bool front = dot(*d, n) < 0.0f;
     const float3 nf = front ? n : -n;
     const float3 sf = front ? ns : -ns;
-    absorb(S, M, front, t, beta);
+    walk->medium = mediumOn(M, front);
+    if (walking) passThrough(in, t, beta);
+    else attenuate(S->media + walk->medium, t, beta);
 
     if (M->type == MAT_EMISSIVE) return false;
     if (M->type == MAT_DIFFUSE) {
-        // Direct light (depth 0) is already handled by next-event estimation.
-        if (depth > 0) depositPhoton(G, p, -*d, *beta);
+        // Direct light (straight from the lamp) is already handled by next-event estimation.
+        if (*depth > 0 || walk->steps > 0) depositPhoton(G, p, -*d, *beta, GATHER_ARRIVING);
         // Russian roulette keeps photon power roughly constant.
         const float3 bNew = *beta * albedoAt(M, p);
         const float lOld = luminance(*beta);
         const float q = lOld > 0.0f ? fmax(0.0f, 1.0f - luminance(bNew) / lOld) : 1.0f;
-        if (rngNext(rng) < q) return false;
-        *beta = bNew * (1.0f / (1.0f - q));
+        const float u = rngNext(rng);
+        float3 side = nf;
+        if (u < q) {
+            // Not reflected: absorbed, or passed on by a thin sheet.
+            const float3 bThrough = *beta * transmissionOf(M);
+            const float share = lOld > 1e-30f ? luminance(bThrough) / lOld : 0.0f;
+            if (u >= share) return false;
+            *beta = bThrough * (1.0f / share);
+            side = -nf;
+            walk->medium = mediumOn(M, !front);
+        } else {
+            *beta = bNew * (1.0f / (1.0f - q));
+        }
+        walk->steps = 0;
         const float u1 = rngNext(rng);
         const float u2 = rngNext(rng);
-        *d = sampleCosine(nf, u1, u2, 1.0f);
-        *o = p + nf * kRayEps;
-        return true;
-    }
-    if (M->type == MAT_MIRROR) {
+        *d = sampleCosine(side, u1, u2, 1.0f);
+        *o = p + side * kRayEps;
+    } else if (M->type == MAT_MIRROR) {
         float pdf;
-        return reflectMetal(M, p, nf, sf, o, d, beta, &pdf, rng);
+        if (!reflectMetal(M, p, nf, sf, o, d, beta, &pdf, rng)) return false;
+    } else {
+        const int from = walk->medium;
+        const float share = scatterDielectric(S, M, front, p, nf, sf, o, d, beta, lambda, &walk->medium, rng, false);
+        if (walk->steps > 0) {  // the end of a walk, or the surface turns the photon back
+            if (share > 0.0f) depositPhoton(G, p, -nf, *beta * share, GATHER_LEAVING);
+            if (walk->medium == from) return ++walk->steps < S->k->maxWalkSteps;
+            walk->steps = 0;
+        }
     }
-    scatterDielectric(S, M, front, p, nf, sf, o, d, beta, lambda, rng, false);
-    return true;
+    return ++*depth < S->k->maxPhotonDepth;
 }
 
 // Persistent kernel: as many work-items as the GPU runs at once, each tracing photon after photon,
@@ -1121,6 +1280,9 @@ void kPhotons(__global const float4* tables, __local float4* sceneLocal, __const
     int depth = 0;
     float3 o = (float3)(0.0f), d = (float3)(0.0f), beta = (float3)(0.0f);
     float lambda = 0.0f;
+    Walk walk;
+    walk.medium = 0;
+    walk.steps = 0;
     Rng rng;
     rng.state = 0u;
 
@@ -1137,7 +1299,7 @@ void kPhotons(__global const float4* tables, __local float4* sceneLocal, __const
             if (photon == -1) {
                 const int index = base + rank;
                 if (index < numPhotons) {
-                    emitPhoton(&scene, index, passSeed, passHash, &o, &d, &beta, &rng);
+                    emitPhoton(&scene, index, passSeed, passHash, &o, &d, &beta, &walk, &rng);
                     photon = index;
                     depth = 0;
                     lambda = 0.0f;
@@ -1151,7 +1313,7 @@ void kPhotons(__global const float4* tables, __local float4* sceneLocal, __const
         if (photon == -1) {
             const int index = atomic_inc(photonNext);
             if (index < numPhotons) {
-                emitPhoton(&scene, index, passSeed, passHash, &o, &d, &beta, &rng);
+                emitPhoton(&scene, index, passSeed, passHash, &o, &d, &beta, &walk, &rng);
                 photon = index;
                 depth = 0;
                 lambda = 0.0f;
@@ -1161,9 +1323,7 @@ void kPhotons(__global const float4* tables, __local float4* sceneLocal, __const
         }
         if (photon < 0) break;
 #endif
-        if (photon >= 0 &&
-            (!photonBounce(&scene, &grid, depth, &o, &d, &beta, &lambda, &rng) ||
-             ++depth >= k->maxPhotonDepth))
+        if (photon >= 0 && !photonBounce(&scene, &grid, &depth, &o, &d, &beta, &lambda, &walk, &rng))
             photon = -1;
     }
 }

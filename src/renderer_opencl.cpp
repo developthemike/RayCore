@@ -311,7 +311,7 @@ public:
     const uint8_t* finishedPreview(int& w, int& h) override;
 
 private:
-    void buildProgram(const Device& device);
+    void buildProgram(const Device& device, bool translucent);
     Kernel kernel(const char* name, size_t requiredGroup);
     Mem buffer(size_t bytes, cl_mem_flags flags = CL_MEM_READ_WRITE, const void* data = nullptr);
     void zero(const Mem& m, size_t bytes);
@@ -374,7 +374,7 @@ OpenCLRenderer::OpenCLRenderer(const Scene& scene, const RenderSettings& setting
     CL_CHECK(err);
     queue_ = Queue(clCreateCommandQueue(context_.get(), device_, 0, &err));
     CL_CHECK(err);
-    buildProgram(device);
+    buildProgram(device, gs.translucent);
 
     kCamera_ = kernel("kCamera", 128);
     kMaxRadius_ = kernel("kMaxRadius", kScanGroup);
@@ -465,7 +465,7 @@ OpenCLRenderer::~OpenCLRenderer() {
     }
 }
 
-void OpenCLRenderer::buildProgram(const Device& device) {
+void OpenCLRenderer::buildProgram(const Device& device, bool translucent) {
     // OpenCL C version: 3.0 devices take CL3.0 (their CL_DEVICE_OPENCL_C_VERSION says 1.2), 2.x
     // devices CL2.0, the rest CL1.2. The kernels are 1.2 code; the newer versions add sub-groups
     // and C11 atomics, used where the device has them.
@@ -496,7 +496,8 @@ void OpenCLRenderer::buildProgram(const Device& device) {
                          " -DRC_SIZEOF_Material=" + std::to_string(sizeof(Material)) +
                          " -DRC_SIZEOF_Medium=" + std::to_string(sizeof(Medium)) +
                          " -DRC_SIZEOF_Light=" + std::to_string(sizeof(Light)) +
-                         " -DRC_SIZEOF_Constants=" + std::to_string(sizeof(Constants));
+                         " -DRC_SIZEOF_Constants=" + std::to_string(sizeof(Constants)) +
+                         (translucent ? " -DRC_TRANSLUCENT=1" : "");
     const std::string features = std::string(subgroups ? " -DRC_SUBGROUPS=1" : "") +
                                  (vote ? " -DRC_VOTE=1" : "") + (floatAtomics ? " -DRC_FLOAT_ATOMICS=1" : "");
 

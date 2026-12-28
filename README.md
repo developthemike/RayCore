@@ -1,7 +1,8 @@
 # RayCore
 
-A GPU ray tracer in C++ that renders **caustics**: the bright, focused patterns light makes
-after passing through a glass ball or a glass of water.
+A GPU ray tracer in C++ that renders **caustics**, the bright, focused patterns light makes
+after passing through a glass ball or a glass of water, and **subsurface scattering**, the glow of
+light inside wax, marble, jade or milk.
 
 It uses **Stochastic Progressive Photon Mapping** (SPPM; Hachisuka & Jensen 2009) running on the
 GPU, with CUDA on NVIDIA GPUs or OpenCL on GPUs of any vendor.
@@ -16,6 +17,13 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
 
 ![Christmas light](renders/bulb.png)
 
+`--scene translucent`: things light shines through, with a low sun behind them. The plaster ball
+is opaque, so the side facing the camera is dark. The alabaster ball next to it is about as white,
+but light scatters through it and it glows, as do the candle, the milk and the jade ring. The paper
+screen lets light through too, and shows the shadow of the plant behind it.
+
+![Candle, milk, jade, alabaster and paper lit from behind](renders/translucent.png)
+
 ## Features
 
 - **Caustics**: through glass, water and nested glass/water interfaces, including caustics
@@ -27,13 +35,19 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
   Abbe number), so caustics get rainbow-tinted edges.
 - **Absorption**: Beer-Lambert tint inside glass and water (and the coloured and black glass
   of the Christmas light).
+- **Subsurface scattering**: light that enters wax, marble, jade or milk wanders about inside,
+  each colour with its own mean free path, and comes out somewhere else. Works for any closed
+  body, meshes included, and behind glass.
+- **Diffuse transmission**: thin sheets such as paper, cloth and leaves pass part of the light
+  to their other side.
 - **Fresnel**: exact reflection/refraction weights, including total internal reflection.
 - **Christmas light**: flame-shaped red glass, a glowing zigzag tungsten filament, a clear
   glass stem, a threaded nickel screw base, a black glass insulator and a solder contact,
   all built from analytic surfaces.
 - **Shapes**: spheres, quads, disks, and quadrics of revolution at any orientation
   (cylinders, cones, spheroids, paraboloids, hyperboloids), with bounding-sphere groups.
-- **Materials**: diffuse, glass/water, and metal from perfect mirror to glossy (GGX).
+- **Materials**: diffuse, thin translucent sheets, glass/water, scattering bodies, and metal
+  from perfect mirror to glossy (GGX).
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
 - **FBX import**: triangle meshes from binary FBX files, with their materials mapped to glass,
   metal or diffuse, rendered in a studio with a low sun. Meshes use a BVH on the GPU.
@@ -59,6 +73,8 @@ the shadows of the stem, the filament and the lead-in wires show inside it.
 
 The CUDA backend was tested on Windows 11 with an RTX 5090, CUDA 13.5 and Visual Studio 2026
 (MSVC 19.52). It also builds on Linux with CUDA 13.5 and GCC 15, but has not been run there.
+Its code for subsurface scattering and thin sheets has not been run on an NVIDIA GPU yet: it
+compiles, and emulated on a CPU its kernels gave the same images as the OpenCL ones, up to noise.
 The OpenCL backend was tested on Ubuntu 26.04 with GCC 15 and Intel's compute
 runtime 26.05, on an Intel Arc A550M and an Intel Iris Xe. The Linux preview window was tested
 on the same machine's GNOME desktop, which runs X11 programs through XWayland.
@@ -97,6 +113,7 @@ source in the executable.
 build\raycore.exe                                       # Cornell box, live preview, saves cornell.png
 build\raycore.exe --scene table                         # glass of water + crystal ball under a spotlight
 build\raycore.exe --scene bulb                          # red Christmas light on a white table
+build\raycore.exe --scene translucent                   # candle, milk, jade and paper lit from behind
 build\raycore.exe --scene table --time 30 --no-window   # 30 seconds, no window
 build\raycore.exe --width 1920 --height 1080 --passes 5000 --out big.png
 build\raycore.exe --model window.fbx --model-up z       # an FBX model, lit in a studio
@@ -109,7 +126,7 @@ such as over SSH without X forwarding, it says why and renders to the PNG.
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--scene NAME` | `cornell`, `table` or `bulb` | `cornell` |
+| `--scene NAME` | `cornell`, `table`, `bulb` or `translucent` | `cornell` |
 | `--model FILE` | render a binary FBX model instead ([below](#importing-fbx-models)) | - |
 | `--model-up AXIS` | the model's up axis, if the file has it wrong: `x`, `y`, `z`, `-x`, `-y`, `-z` | from the file |
 | `--model-turn DEG` | turn the model about the vertical axis | 0 |
@@ -147,7 +164,7 @@ camera or the light restarts the render.
 
 ### Moving the light
 
-Each scene has a main light that can be moved: the sun in the table scene and in model
+Each scene has a main light that can be moved: the sun in the table, translucent and model
 scenes, the ceiling lamp in the Cornell box, and the key light and softbox together in the
 bulb scene. Its direction is given as seen from the middle of the scene:
 
@@ -163,6 +180,7 @@ rendered again without the window:
 ```powershell
 build\raycore.exe --scene table --light 100,30            # the sun from the right
 build\raycore.exe --model window.fbx --model-up z --light 160,30
+build\raycore.exe --scene translucent --light 0,35        # from the front, plaster and alabaster look alike
 ```
 
 The lights keep their brightness on the scene wherever they go. A light that would pass
@@ -179,8 +197,9 @@ The preview window adds 2 to 4%. Slower GPUs scale accordingly. To see the GPU's
 
 With OpenCL on an Intel Arc A550M laptop GPU, a pass takes about 10.8 ms for the Cornell box,
 10.6 ms for the table and 18.5 ms for the bulb, so the default 2000 passes take 21 to 37
-seconds. The integrated Iris Xe takes about 32 ms per pass for the Cornell box. With the preview
-window open, the Arc's passes take less than 1% longer.
+seconds. The translucent scene takes about 26 ms per pass, or 52 seconds, as photons take many
+steps inside the milk and the wax. The integrated Iris Xe takes about 32 ms per pass for the
+Cornell box. With the preview window open, the Arc's passes take less than 1% longer.
 
 ### Importing FBX models
 
@@ -241,7 +260,8 @@ kernels in `src/renderer.cu` are described here; the OpenCL kernels in
 1. **Camera pass** (`kCamera`): one thread per pixel follows the camera ray through mirrors,
    metal and glass, choosing reflection or refraction by Fresnel weight. It stops at the first
    diffuse surface. There it adds direct light with a shadow ray and stores a *visible point*:
-   position, normal, throughput and search radius.
+   position, normal, throughput and search radius. The surface of a body that scatters light
+   inside gets a visible point too.
 2. **Grid build** (`kGridCount`, CUB scan, `kGridFill`): visible points are inserted into
    a hashed uniform grid, using a counting sort so each cell's entries are stored together.
    A cell is twice as wide as the largest search radius, so each visible point overlaps at
@@ -249,8 +269,9 @@ kernels in `src/renderer.cu` are described here; the OpenCL kernels in
    Neighbouring cells hash to neighbouring buckets, and threads of a warp that add to the
    same bucket combine their atomics.
 3. **Photon pass** (`kPhotons`): each photon is emitted from a light and traced through the
-   scene. At every diffuse bounce after the first, it adds its power to the visible points
-   whose radius contains it (atomics, using 128-bit vector atomics on Hopper/Blackwell).
+   scene. At every diffuse bounce after the first, and wherever it comes out of a scattering
+   body, it adds its power to the visible points whose radius contains it (atomics, using
+   128-bit vector atomics on Hopper/Blackwell).
    Photons that passed through the glass ball or the water form the caustics. Path lengths
    vary a lot: about 3 bounces on average, but the longest of 32 photons often takes 12. So
    instead of one thread per photon, the kernel runs just enough threads to fill the GPU.
@@ -301,11 +322,48 @@ Other details:
   share the GPU, so the preview refreshes 30 times a second right after a start or camera
   move and slows to 4 times a second as the image settles.
 
+### Light inside things
+
+A medium can scatter light as well as absorb it. A photon that enters a body of such a medium
+goes on a **random walk**: it flies some distance, is absorbed there or sent off in a new
+direction, and so on until it reaches the surface again and gets out. The walk is traced through
+the actual shape, not looked up in a diffusion formula for a flat, endless slab, so thin parts,
+edges, holes and things inside the body come out right.
+
+- **Seeing the light**: each time a walk reaches the surface, the photon adds the share of its
+  power that gets out to the visible points there. So the surface of a scattering body gathers
+  the light that leaves it just as a diffuse surface gathers the light that arrives, and the
+  progressive radius reduction works the same. Light that crosses the body without any
+  collision is followed by the camera paths instead, which either stop at the surface or go
+  straight on, by how much light gets through.
+- **Colour**: each colour is scattered and absorbed at its own rate, so light that has come far
+  through the candle is a deeper yellow. A step is drawn for one colour and weighted for all three
+  in a way that keeps the photon's total power the same, so no photon gets bright enough to show
+  as a speck.
+- **Thin sheets** have no inside. A photon is reflected, passed to the other side or absorbed,
+  and the camera gathers the light of one side or the other, chosen by how much each contributes.
+- **Speed**: inside a body only its own surfaces can be in the way, so a step tests just those.
+  A walk ends after 4096 steps, which only bodies hundreds of mean free paths thick can notice.
+  The code for all this would slow the other scenes down by about a fifth, so the kernels are
+  built with and without it, and those scenes run the version without.
+
+One thing is approximate. Light that comes out is taken to have forgotten its direction, so it
+leaves evenly in all directions apart from the Fresnel reflection at the surface. That holds
+after a few collisions, less so for bodies only a few mean free paths thick. Three checks:
+
+- A white body in an evenly lit white room must be invisible. It is, to within 0.2%, for
+  refractive indices of 1.3 and 1.5. The worst case is an index of 1.0, which reflects no light
+  back inside: a ball ten mean free paths across is then 2% too dark.
+- Against a separate brute-force path tracer without this approximation, a solid ball is within
+  1.3% in every colour channel (5% on its brightly lit top), a hollow globe with walls two mean
+  free paths thick within about 3%, a thin sheet within 0.4% and the whole image within 0.2%.
+- A ball made of triangles gives the same result as a true sphere, to within 0.2%.
+
 ### The OpenCL backend
 
 The OpenCL kernels follow the CUDA kernels step for step and draw the same samples for the
 same seed. Their renders match the CUDA renders in `renders/` to within the rendering noise
-(PSNR 39 to 43 dB). The differences:
+(PSNR 39 to 43 dB); `translucent.png` there is an OpenCL render. The differences:
 
 - **CUB**: where the CUDA backend calls CUB (the largest radius, the prefix sum of the bucket
   counts), the OpenCL backend runs its own reduction kernel and a three-kernel scan.
@@ -317,6 +375,9 @@ same seed. Their renders match the CUDA renders in `renders/` to within the rend
   on its own, and float adds by compare-and-swap. The start-up line names the features in use.
   The environment variable `RAYCORE_OPENCL_PORTABLE=1` turns them off, to rule them out when a
   driver misbehaves.
+- **Translucency**: the CUDA kernels that trace rays are compiled twice, with and without the
+  code for scattering media and thin sheets (a template argument). The OpenCL kernels are compiled
+  when the program starts, so only the version the scene needs is built (`RC_TRANSLUCENT`).
 - **Grid build**: each entry has its own atomic; there is no combining of a warp's atomics.
   The scene tables go in local memory, OpenCL's name for shared memory.
 - **No 64-bit integers**: the sample sequences and the grid's cell hash are computed from
@@ -360,6 +421,10 @@ int lamp  = s.addEmitter(vec3(30.0f));                            // or addEmitt
 int wall  = s.addDiffuse(vec3(0.7f));
 int steel = s.addMirror(vec3(0.7f), 0.05f);                       // tint, roughness (0 = perfect mirror)
 int edge  = s.withMedia(wall, glass, air);                        // copy of 'wall' that touches glass in front
+int wax   = s.addMedium(1.45f, 0.0f, vec3(0.08f, 0.35f, 1.3f),    // absorption and
+                        vec3(30.0f, 32.0f, 34.0f));               // scattering, per unit of length
+int candle = s.addDielectric(air, wax);                           // surface of a body of wax
+int paper = s.addDiffuse(vec3(0.5f), vec3(0.4f));                 // thin sheet: reflects 50%, passes on 40%
 
 s.addSphere(vec3(0, 0.5f, 0), 0.5f, clear);                       // normal points outward = front side
 s.addQuad(corner, edgeU, edgeV, wall);                            // front side = cross(edgeU, edgeV)
@@ -390,6 +455,20 @@ s.addQuad(corner, edgeU, edgeV, lamp);
 crests); with k < 0 it pinches (hyperboloids, like the thread roots). Opaque surfaces that
 touch coloured glass or water need `withMedia`, so that light reaching them is absorbed by
 the medium it travelled through. Medium 0 (normally air) is the default on both sides.
+
+A medium with a scattering coefficient needs a closed body around it, made of surfaces that name
+the medium on their inner side. Its surface can also be a glass wall, as for the milk. Light goes
+1 / (absorption + scattering) between collisions on average. The shorter that is compared with the
+body, the more solid the body looks; the less it absorbs compared with what it scatters, the paler.
+To use measured values, such as those of [Jensen et al.
+2001](https://graphics.stanford.edu/papers/bssrdf/), take the *reduced* scattering coefficient
+and convert to scene units: in the translucent scene one unit is 10 cm, so values per mm are
+multiplied by 100. Some limits:
+
+- The mean free path should stay above 0.002 units. Rays start 0.0002 units off a surface, which
+  makes denser bodies 1 to 4% too dark.
+- Opaque things inside a scattering body need `withMedia`, or its light passes through them.
+- Medium 0 and the medium the camera is in cannot scatter.
 
 Lights can be quads (emitting from their front side), spheres or cylinders. The scene should
 be **closed**, e.g. inside a box: photons that escape are wasted, and nothing outside the
