@@ -8,7 +8,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -23,8 +26,106 @@ bool hasAny(const std::string& name, std::initializer_list<const char*> words) {
     return false;
 }
 
+const std::initializer_list<const char*> kMetals = {"chrome", "steel",  "iron",   "metal",  "alumin",
+                                                    "silver", "gold",   "copper", "brass",  "bronze",
+                                                    "nickel", "titanium", "pewter"};
+
 vec3 clamp01(vec3 c, float lo, float hi) {
     return vec3(std::clamp(c.x, lo, hi), std::clamp(c.y, lo, hi), std::clamp(c.z, lo, hi));
+}
+
+// Materials that scatter light inside: refractive index, and collisions per metre for red, green
+// and blue. Marble, milk and skin are the reduced coefficients measured by Jensen et al. 2001, "A
+// Practical Model for Subsurface Light Transport"; wax, alabaster and jade are those of the
+// translucent scene, and soap is a guess between wax and marble.
+struct BodyKind {
+    const char* word;  // in the material's name
+    const char* kind;
+    float ior;
+    vec3 density;
+};
+const BodyKind kBodyKinds[] = {
+    {"wax", "wax", 1.45f, vec3(300.0f, 320.0f, 350.0f)},
+    {"candle", "wax", 1.45f, vec3(300.0f, 320.0f, 350.0f)},
+    {"alabaster", "alabaster", 1.5f, vec3(360.0f, 380.0f, 400.0f)},
+    {"marble", "marble", 1.5f, vec3(2190.0f, 2620.0f, 3000.0f)},
+    {"jade", "jade", 1.6f, vec3(540.0f, 520.0f, 525.0f)},
+    {"milk", "milk", 1.35f, vec3(2550.0f, 3210.0f, 3770.0f)},
+    {"skin", "skin", 1.4f, vec3(740.0f, 880.0f, 1010.0f)},
+    {"soap", "soap", 1.45f, vec3(500.0f, 530.0f, 560.0f)},
+};
+
+// Rays start 0.0002 units off a surface, which makes bodies denser than this too dark.
+constexpr float kMaxDensity = 1.0f / 0.002f;  // collisions per scene unit
+
+// Thin sheets, with the share of the light they do not absorb that goes through them.
+struct SheetKind {
+    const char* word;
+    const char* kind;
+    float through;
+};
+const SheetKind kSheetKinds[] = {
+    {"paper", "paper", 0.4f}, {"cloth", "cloth", 0.35f},      {"leaf", "leaf", 0.5f},
+    {"leaves", "leaf", 0.5f}, {"curtain", "curtain", 0.45f},
+};
+
+// The kind whose word is in a (lower-case) material name, or nullptr. Names of glass, mirrors and
+// metals keep their meaning ("milk glass", "gold leaf"), and so do things that only sound alike.
+template <class Kind, size_t N>
+const Kind* findKind(const Kind (&kinds)[N], const std::string& name) {
+    std::string letters;  // "Candle_Holder" -> "candleholder"
+    for (char c : name)
+        if (std::isalpha((unsigned char)c)) letters += c;
+    if (hasAny(letters, {"candlestick", "candleholder", "soapdish", "soapstone", "waxed", "skinned", "wallpaper"}))
+        return nullptr;
+    for (const Kind& k : kinds)
+        if (name.find(k.word) != std::string::npos) return &k;
+    return nullptr;
+}
+
+// The share of its collisions that must scatter light rather than absorb it for a thick body to
+// reflect the share 'reflectance' of the light that enters it (the diffuse reflectance of Jensen et
+// al. 2001, solved by bisection).
+float scatteringShare(float reflectance, float ior) {
+    const float fdr = -1.440f / (ior * ior) + 0.710f / ior + 0.668f + 0.0636f * ior;
+    const float a = (1.0f + fdr) / (1.0f - fdr);  // light the surface turns back inside
+    float lo = 0.0f, hi = 1.0f;
+    for (int i = 0; i < 30; ++i) {
+        const float mid = 0.5f * (lo + hi), x = std::sqrt(3.0f * (1.0f - mid));
+        const float r = 0.5f * mid * (1.0f + std::exp(-4.0f / 3.0f * a * x)) * std::exp(-x);
+        (r < reflectance ? lo : hi) = mid;
+    }
+    return 0.5f * (lo + hi);
+}
+
+// Whether the triangles of a material enclose space without gaps: every edge is then used as often
+// in one direction as in the other. Goes by the side their normals point to, as the renderer does.
+bool isClosed(const FbxScene& fbx, int material) {
+    struct Hash {
+        size_t operator()(const vec3& p) const {
+            const std::hash<float> h;
+            return (h(p.x) * 31 + h(p.y)) * 1000003 + h(p.z);
+        }
+    };
+    struct Equal {
+        bool operator()(const vec3& a, const vec3& b) const { return a.x == b.x && a.y == b.y && a.z == b.z; }
+    };
+    std::unordered_map<vec3, uint32_t, Hash, Equal> ids;  // corners in the same place are one vertex
+    std::unordered_map<uint64_t, int> balance;            // per edge
+    for (size_t t = 0; t < fbx.triangles(); ++t) {
+        if (fbx.material[t] != material) continue;
+        const vec3 *p = &fbx.positions[3 * t], *n = &fbx.normals[3 * t];
+        uint32_t v[3];
+        for (int c = 0; c < 3; ++c) v[c] = ids.emplace(p[c], (uint32_t)ids.size()).first->second;
+        if (dot(cross(p[1] - p[0], p[2] - p[0]), n[0] + n[1] + n[2]) < 0.0f) std::swap(v[1], v[2]);
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t a = v[c], b = v[(c + 1) % 3];
+            if (a != b) balance[(uint64_t)std::min(a, b) << 32 | std::max(a, b)] += a < b ? 1 : -1;
+        }
+    }
+    for (const auto& edge : balance)
+        if (edge.second != 0) return false;
+    return !balance.empty();
 }
 
 // Rows of the rotation that turns the given axis ("x", "-z", ...) into +y, keeping the
@@ -116,6 +217,37 @@ Scene buildModelScene(const ModelOptions& opt) {
     for (size_t i = 0; i < fbx.materials.size(); ++i) {
         const FbxMaterial& m = fbx.materials[i];
         const std::string name = lower(m.name);
+        const char* unfit = "";  // why a material named like a translucent one is not made one
+        if (!hasAny(name, {"glass", "crystal", "water", "liquid", "transparent", "mirror"}) && !hasAny(name, kMetals)) {
+            const BodyKind* body = findKind(kBodyKinds, name);
+            const SheetKind* sheet = body ? nullptr : findKind(kSheetKinds, name);
+            const bool closed = (body || sheet) && area[i] > 0.0 && isClosed(fbx, (int)i);
+            if (body && closed && volume[i] != 0.0) {
+                // The material's colour is that of a thick body. Too dense a body gets fewer
+                // collisions of every kind, which keeps its colour but lets light spread further.
+                const vec3 real = body->density * (1.0f / scale);
+                const vec3 density = real * std::min(1.0f, kMaxDensity / maxComp(real));
+                const vec3 c = clamp01(m.diffuse, 0.01f, 0.9f);
+                const vec3 sigmaS = density * vec3(scatteringShare(c.x, body->ior), scatteringShare(c.y, body->ior),
+                                                   scatteringShare(c.z, body->ior));
+                const int medium = s.addMedium(body->ior, 0.0f, density - sigmaS, sigmaS);
+                // Normals that point inwards have the medium in front of the surface.
+                mat[i] = volume[i] > 0.0 ? s.addDielectric(air, medium) : s.addDielectric(medium, air);
+                const auto millimetres = [&](vec3 d) { return 3000.0f / (scale * (d.x + d.y + d.z)); };
+                std::printf("  %-36s %s, scatters light every %.1f mm", m.name.c_str(), body->kind, millimetres(density));
+                if (density.x < real.x) std::printf(" (really %.1f mm)", millimetres(real));
+                std::printf("\n");
+                continue;
+            }
+            if (sheet && !closed) {
+                const vec3 c = clamp01(m.diffuse, 0.0f, 0.9f);
+                mat[i] = s.addDiffuse(c * (1.0f - sheet->through), c * sheet->through);
+                std::printf("  %-36s %s, a thin sheet\n", m.name.c_str(), sheet->kind);
+                continue;
+            }
+            if (body) unfit = " (its mesh is not closed, so it cannot scatter light inside)";
+            if (sheet) unfit = " (its mesh is closed, so it is not a thin sheet)";
+        }
         if (hasAny(name, {"glass", "crystal", "water", "ice", "liquid", "transparent"}) || m.opacity < 0.99f) {
             // Tint: the material's colour is the light let through by a typical thickness of it.
             float thickness = area[i] > 0.0 && volume[i] > 0.0 ? (float)(2.0 * volume[i] / area[i]) : 0.0f;
@@ -125,15 +257,14 @@ Scene buildModelScene(const ModelOptions& opt) {
             const bool water = hasAny(name, {"water", "liquid", "ice"});
             const int medium = s.addMedium(water ? 1.333f : 1.52f, water ? 55.0f : 58.0f, sigma);
             mat[i] = s.addDielectric(air, medium);
-            std::printf("  %-36s glass, %.1f mm thick on average\n", m.name.c_str(), 1000.0f * thickness);
+            std::printf("  %-36s glass, %.1f mm thick on average%s\n", m.name.c_str(), 1000.0f * thickness, unfit);
             continue;
         }
         const char* kind;
         if (hasAny(name, {"mirror"})) {
             mat[i] = s.addMirror(clamp01(m.diffuse, 0.5f, 0.95f), 0.0f);
             kind = "mirror";
-        } else if (hasAny(name, {"chrome", "steel", "iron", "metal", "alumin", "silver", "gold", "copper", "brass",
-                                 "bronze", "nickel", "titanium", "pewter"})) {
+        } else if (hasAny(name, kMetals)) {
             float r = roughnessDefault;
             if (hasAny(name, {"satin", "brushed", "matte", "rough"})) r = 0.3f;
             if (hasAny(name, {"polished", "chrome", "mirror"})) r = 0.03f;
@@ -143,7 +274,7 @@ Scene buildModelScene(const ModelOptions& opt) {
             mat[i] = s.addDiffuse(clamp01(m.diffuse, 0.0f, 0.9f));
             kind = "diffuse";
         }
-        std::printf("  %-36s %s\n", m.name.c_str(), kind);
+        std::printf("  %-36s %s%s\n", m.name.c_str(), kind, unfit);
     }
     int untextured = -1;  // for triangles without a material
     s.triangles.reserve(numTris);
@@ -156,11 +287,16 @@ Scene buildModelScene(const ModelOptions& opt) {
             tri.n[c] = fbx.normals[3 * t + c];
         }
         tri.material = m >= 0 ? mat[m] : untextured;
+        // Light must be able to leave a scattering body through a base that rests on the floor, so
+        // the base ends just above it.
+        const Material& M = s.materials[tri.material];
+        if (scatters(s.media[M.mediumFront]) || scatters(s.media[M.mediumBack]))
+            for (vec3& p : tri.p) p.y = std::max(p.y, 0.0005f);
         s.triangles.push_back(tri);
     }
     if (s.materials.size() > (size_t)kMaxMaterials - 8 || s.media.size() > (size_t)kMaxMedia)
         throw std::runtime_error("the model has too many materials (at most " + std::to_string(kMaxMaterials - 8) +
-                                 ", of which " + std::to_string(kMaxMedia - 1) + " glass)");
+                                 ", of which " + std::to_string(kMaxMedia - 1) + " glass or scattering light)");
 
     // The studio: a closed room around the model, normals inward.
     const float W = ext.x, H = ext.y, D = ext.z;

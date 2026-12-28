@@ -50,7 +50,7 @@ screen lets light through too, and shows the shadow of the plant behind it.
   from perfect mirror to glossy (GGX).
 - **Lights**: quad, sphere and cylinder area lights, and soft-edged spotlights.
 - **FBX import**: triangle meshes from binary FBX files, with their materials mapped to glass,
-  metal or diffuse, rendered in a studio with a low sun. Meshes use a BVH on the GPU.
+  metal, scattering bodies, thin sheets or diffuse, rendered in a studio with a low sun. Meshes use a BVH on the GPU.
 - **Live preview window** (Windows, and Linux with X11): watch the image converge, orbit and
   pan the camera, adjust exposure.
 - **Two GPU backends**: CUDA for NVIDIA GPUs, and OpenCL for GPUs of any vendor.
@@ -219,12 +219,37 @@ Each material becomes one of the renderer's materials, chosen by its name and va
 | name contains glass, crystal, water, ice, liquid or transparent, or opacity below 1 | glass, tinted by its diffuse colour; water if the name contains water, liquid or ice |
 | name contains mirror | a perfect mirror |
 | name contains a metal (steel, chrome, gold, aluminium, ...) | glossy metal; satin, brushed or matte make it rougher, polished or chrome smoother |
+| name contains wax, candle, marble, alabaster, jade, milk, skin or soap, on closed meshes | a body that scatters light inside, in its diffuse colour |
+| name contains paper, cloth, leaf (or leaves) or curtain, on open meshes | a thin sheet that passes on part of the light, in its diffuse colour |
 | anything else | diffuse, in its diffuse colour |
+
+If a name fits several rows, glass, mirror and metal win, so "milk glass" is glass and "gold leaf"
+is metal. A scattering or thin-sheet name wins over an opacity below 1, and over "ice", so "rice
+paper" is paper. Candlesticks, candle holders, soap dishes, soapstone, wallpaper, and waxed or
+skinned things are not taken for wax, soap, paper or skin.
 
 A glass material's colour is the colour of light that has crossed the glass once. The tint
 comes from absorption inside the glass, scaled by the material's average thickness as
 measured from its meshes. Glass meshes should therefore be closed and have thickness, as real
 glass does. Textures are not read.
+
+**Scattering bodies** are as dense as the real material, and their diffuse colour is the colour a
+thick piece has. Two things to know:
+
+- Their meshes must be closed, with no holes: light has to stay inside until it comes out through
+  the surface. If any mesh with the material has a gap, the material is treated as if it had
+  another name, usually as diffuse, and the material list says so. Give a marble floor made of a
+  single plane its own material, so that a marble statue can still scatter light.
+- Light travels at least 2 mm between collisions in the densest colour, because the renderer makes
+  denser bodies too dark. Real marble and milk are 6 to 8 times denser than that and skin twice, so
+  small things made of them look more translucent than they should, rather like wax. Their colour
+  stays right. The list gives both distances. (Models that are rescaled keep their real density
+  where it fits this limit.)
+
+**Thin sheets** must be single surfaces without thickness. A closed mesh, such as a cushion or a
+curtain modelled with two sides, stays diffuse, and the list says so. The diffuse colour is the
+light the sheet does not absorb, of which 35% (cloth) to 50% (leaves) goes through. Lit from the
+front, a sheet is therefore darker than a diffuse surface of the same colour.
 
 The model stands on the floor of a grey studio, centred. It is rescaled only if it is smaller
 than 5 cm or larger than 100 m. A small, bright "sun" shines on it from behind, on the left and
@@ -245,7 +270,17 @@ Model: 125478 triangles, 17 materials, 3.70 x 5.80 x 0.66 m (w x h x d)
   Cathedral Stone                      diffuse
 ```
 
-A model can have up to 56 materials, at most 31 of them glass, and up to 16 million triangles.
+Scattering bodies and thin sheets are listed like this:
+
+```
+  Candle Wax                           wax, scatters light every 3.1 mm
+  White Marble                         marble, scatters light every 2.3 mm (really 0.4 mm)
+  Rice Paper                           paper, a thin sheet
+  Marble Floor                         diffuse (its mesh is not closed, so it cannot scatter light inside)
+```
+
+A model can have up to 56 materials, at most 31 of them glass or scattering bodies, and
+up to 16 million triangles.
 
 ## How it works
 
